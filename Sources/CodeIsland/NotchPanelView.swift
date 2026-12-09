@@ -1195,7 +1195,7 @@ private struct CompactToolStatus: View {
                 .truncationMode(.tail)
                 .help(liveOutput)
             } else if displayStatus == .processing {
-                TypingIndicator(fontSize: 11, label: L10n.shared["typing_thinking"], bright: true)
+                TypingIndicator(fontSize: 11, label: thinkingLabel(for: displaySession, maxCharacters: 48), bright: true)
                     .id("thinking-\(appState.rotatingSessionId ?? "")")
             }
         }
@@ -5381,7 +5381,7 @@ private struct SessionCard: View, Equatable {
                 }
             }
         case .thinking:
-            TypingIndicator(fontSize: fontSize, label: L10n.shared["typing_thinking"])
+            TypingIndicator(fontSize: fontSize, label: thinkingLabel(for: session, maxCharacters: 60))
         }
     }
 
@@ -5674,7 +5674,7 @@ private struct SessionCard: View, Equatable {
             if let prompt = session.lastUserPrompt {
                 SessionGlyphLine(kind: .prompt, text: prompt, fontSize: max(10, fontSize - 1))
             } else if liveRow == .thinking {
-                TypingIndicator(fontSize: max(10, fontSize - 1), label: L10n.shared["typing_thinking"])
+                TypingIndicator(fontSize: max(10, fontSize - 1), label: thinkingLabel(for: session, maxCharacters: 60))
             }
         } else if showSessionRecap, let recap = session.visibleRecap {
             // Written after the reply, as a summary of where things stand.
@@ -6611,6 +6611,14 @@ private extension View {
 
 // MARK: - Typing Indicator (three bouncing dots)
 
+private func thinkingLabel(for session: SessionSnapshot?, maxCharacters: Int) -> String {
+    guard let intent = session?.lastToolIntent, !intent.isEmpty else {
+        return "🧠 \(L10n.shared["typing_thinking"])"
+    }
+    let clipped = intent.count > maxCharacters ? String(intent.prefix(maxCharacters)) + "…" : intent
+    return "🧠 \(clipped)"
+}
+
 private struct TypingIndicator: View {
     let fontSize: CGFloat
     var label: String? = nil
@@ -6647,31 +6655,32 @@ private struct TypingIndicator: View {
         let peakOpacity: Double = bright ? 0.8 : 0.5
         let midOpacity: Double = bright ? 0.5 : 0.3
         let bandWidth: CGFloat = bright ? 80 : 60
-        let startPhase: CGFloat = bright ? -80 : -60
-        let endPhase: CGFloat = bright ? 100 : 80
 
         return Text(label)
             .font(.system(size: fontSize, design: .monospaced))
             .foregroundStyle(baseColor.opacity(baseOpacity))
-            .overlay(
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: Palette.ink(midOpacity), location: bright ? 0.35 : 0.4),
-                        .init(color: Palette.ink(peakOpacity), location: 0.5),
-                        .init(color: Palette.ink(midOpacity), location: bright ? 0.65 : 0.6),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: bandWidth)
-                .offset(x: startPhase + (endPhase - startPhase) * sweep)
-                .mask(
+            .overlay {
+                GeometryReader { geometry in
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: Palette.ink(midOpacity), location: bright ? 0.35 : 0.4),
+                            .init(color: Palette.ink(peakOpacity), location: 0.5),
+                            .init(color: Palette.ink(midOpacity), location: bright ? 0.65 : 0.6),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: bandWidth, height: geometry.size.height)
+                    .offset(x: -bandWidth + (geometry.size.width + bandWidth) * sweep)
+                }
+                .mask {
                     Text(label)
                         .font(.system(size: fontSize, design: .monospaced))
-                )
-            )
+                }
+                .allowsHitTesting(false)
+            }
     }
 }
 
