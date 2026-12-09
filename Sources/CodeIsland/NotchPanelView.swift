@@ -18,6 +18,15 @@ enum NotchWidthMetrics {
         if hasNotch { return Swift.max(notchW, scaled) }
         return scaled
     }
+
+    /// Room for the idle toolbar, including the widest localized quit pill.
+    static func idlePanelWidth(notchWidth: CGFloat, compactWingWidth: CGFloat, hovered: Bool) -> CGFloat {
+        guard hovered else { return notchWidth + compactWingWidth * 2 }
+        let buttons = 4 * NotchIconButton.hitSize + 3 * 4
+        let normal = CGFloat(13 + 8 + 6) + buttons
+        let armed = 3 * NotchIconButton.hitSize + 3 * 4 + 68 + 6
+        return notchWidth + 2 * max(compactWingWidth, normal, armed)
+    }
 }
 
 // MARK: - Hover interaction state machine
@@ -159,6 +168,8 @@ struct NotchPanelView: View {
     @State private var quotaChipWidth: CGFloat = 0
     /// Measured width of the collapsed right wing (0 until first laid out).
     @State private var rightWingWidth: CGFloat = 0
+    /// The expanded toolbar may need more room than half the notch wing.
+    @State private var expandedRightWingWidth: CGFloat = 0
 
     private var isActive: Bool { appState.hasSessions }
     /// First launch / no-session state should still render a visible marker so the app
@@ -207,13 +218,20 @@ struct NotchPanelView: View {
     }
 
     private var expandedPanelWidth: CGFloat {
-        min(max(effectiveNotchW + 200, 580), maxPanelWidth)
+        let base = min(max(effectiveNotchW + 200, 580), maxPanelWidth)
+        guard hasNotch, expandedRightWingWidth > 0 else { return base }
+        let required = notchW + 2 * (expandedRightWingWidth + SessionGroupingTabsLayout.notchGap)
+        return min(max(base, required), maxPanelWidth)
     }
 
     /// Total panel width — adapts based on state and screen geometry
     private var panelWidth: CGFloat {
         let nw = effectiveNotchW
-        if showIdleIndicator { return idleHovered ? nw + compactWingWidth * 2 + 80 : nw + compactWingWidth * 2 }
+        if showIdleIndicator {
+            return min(NotchWidthMetrics.idlePanelWidth(
+                notchWidth: nw, compactWingWidth: compactWingWidth, hovered: idleHovered
+            ), maxPanelWidth)
+        }
         if !isActive { return hasNotch ? nw - 20 : nw }
         if shouldShowExpanded { return expandedPanelWidth }
         return collapsedBarWidth + quotaReserve.extraWidth + rightWingReserve
@@ -226,6 +244,17 @@ struct NotchPanelView: View {
             contentWidth: rightWingWidth,
             wing: compactWingWidth,
             statusExtra: collapsedStatusExtra,
+            hasNotch: hasNotch
+        )
+    }
+
+    private var expandedHeaderShift: CGFloat {
+        guard showBar, shouldShowExpanded else { return 0 }
+        return ExpandedHeaderLayout.shift(
+            contentWidth: expandedRightWingWidth,
+            panelWidth: expandedPanelWidth,
+            windowWidth: maxPanelWidth,
+            notchWidth: notchW,
             hasNotch: hasNotch
         )
     }
@@ -377,6 +406,7 @@ struct NotchPanelView: View {
                     // 0 while expanded (only the collapsed wing reports) — keep
                     // the last width for the next collapse.
                     .onPreferenceChange(CompactRightWingWidthKey.self) { if $0 > 0 { rightWingWidth = $0 } }
+                    .onPreferenceChange(ExpandedRightWingWidthKey.self) { if $0 > 0 { expandedRightWingWidth = $0 } }
                 } else if showIdleIndicator {
                     IdleIndicatorBar(
                         mascotSize: mascotSize,
@@ -384,7 +414,8 @@ struct NotchPanelView: View {
                         notchW: effectiveNotchW,
                         notchHeight: notchHeight,
                         hasNotch: hasNotch,
-                        hovered: idleHovered
+                        hovered: idleHovered,
+                        appState: appState
                     )
                 } else {
                     // Idle: just the notch shell
@@ -549,6 +580,9 @@ struct NotchPanelView: View {
                     // Completion card: mark entered on hover-in, block collapse until entered
                     if hovering {
                         appState.completionHasBeenEntered = true
+                        if case .completionCard(let sessionId) = appState.surface {
+                            appState.webhookForwarder?.acknowledgeCompletion(sessionId: sessionId)
+                        }
                     } else if appState.completionHasBeenEntered || appState.deferCollapseOnMouseLeave {
                         // Mouse entered then left — allow collapse (immediate or deferred)
                         hoverTimer?.invalidate()
@@ -623,7 +657,7 @@ struct NotchPanelView: View {
                 }
             }
             // Outside onHover on purpose: the hover region moves with the bar.
-            .offset(x: quotaReserve.shift + rightWingReserve / 2)
+            .offset(x: quotaReserve.shift + rightWingReserve / 2 + expandedHeaderShift)
 
             Spacer()
                 .allowsHitTesting(false)
@@ -639,7 +673,7 @@ struct NotchPanelView: View {
         .environment(cardSpace)
         // The expanded header's grouping tabs stay clear of the physical notch.
         .environment(\.sessionGroupingTabsRoom, SessionGroupingTabsLayout.room(
-            panelWidth: panelWidth, notchWidth: notchW, hasNotch: hasNotch
+            panelWidth: panelWidth, notchWidth: notchW, hasNotch: hasNotch, panelShift: expandedHeaderShift
         ))
         .animation(NotchAnimation.open, value: appState.surface)
     }
@@ -830,8 +864,8 @@ enum SessionGroupingTabsLayout {
     /// Room the expanded header leaves the tabs. On a notched screen that is
     /// the wing beside the notch; elsewhere the left half of the panel (the
     /// right half holds the buttons).
-    static func room(panelWidth: CGFloat, notchWidth: CGFloat, hasNotch: Bool) -> CGFloat {
-        let wing = hasNotch ? (panelWidth - notchWidth) / 2 : panelWidth / 2
+    static func room(panelWidth: CGFloat, notchWidth: CGFloat, hasNotch: Bool, panelShift: CGFloat = 0) -> CGFloat {
+        let wing = hasNotch ? (panelWidth - notchWidth) / 2 - panelShift : panelWidth / 2
         return wing - leadingChrome - notchGap
     }
 
@@ -860,6 +894,7 @@ private struct CompactRightWing: View {
     let hasNotch: Bool
     @ObservedObject private var l10n = L10n.shared
     @AppStorage(SettingsKey.soundEnabled) private var soundEnabled = SettingsDefaults.soundEnabled
+    @AppStorage(SettingsKey.webhookEnabled) private var webhookEnabled = SettingsDefaults.webhookEnabled
     @AppStorage(SettingsKey.showToolStatus) private var showToolStatus = SettingsDefaults.showToolStatus
     @AppStorage(SettingsKey.showSessionDots) private var showSessionDots = SettingsDefaults.showSessionDots
     @AppStorage(SettingsKey.quietHoursEnabled) private var quietHoursEnabled = SettingsDefaults.quietHoursEnabled
@@ -891,6 +926,9 @@ private struct CompactRightWing: View {
             if expanded {
                 ExpandedHeaderControls(appState: appState, soundEnabled: $soundEnabled)
             } else {
+                if webhookEnabled {
+                    WebhookStatusButton(appState: appState)
+                }
                 // Quiet hours active — explains why event sounds are silent.
                 if inQuietHours {
                     Image(systemName: "moon.fill")
@@ -976,7 +1014,9 @@ private struct CompactRightWing: View {
         // it clear of the notch (CompactRightWingLayout).
         .fixedSize(horizontal: true, vertical: false)
         .background(GeometryReader { geo in
-            Color.clear.preference(key: CompactRightWingWidthKey.self, value: expanded ? 0 : geo.size.width)
+            Color.clear
+                .preference(key: CompactRightWingWidthKey.self, value: expanded ? 0 : geo.size.width)
+                .preference(key: ExpandedRightWingWidthKey.self, value: expanded ? geo.size.width : 0)
         })
     }
 }
@@ -1220,6 +1260,109 @@ struct NotchIconButton: View {
     }
 }
 
+/// A status control for webhook forwarding and its inactivity countdown.
+private struct WebhookStatusButton: View {
+    var appState: AppState
+    @AppStorage(SettingsKey.webhookEnabled) private var webhookEnabled = SettingsDefaults.webhookEnabled
+    @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var animationGate = MascotAnimationGate.shared
+    @Environment(\.panelContentVisibility) private var visibility
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var deliveryState: WebhookDeliveryState?
+    @State private var hovering = false
+    @State private var activationEffect = 0
+
+    private var shouldPoll: Bool {
+        webhookEnabled && animationGate.isPanelVisible && animationGate.isAwake && (visibility?.isVisible ?? true)
+    }
+
+    private var isWaiting: Bool {
+        if case .waitingForInactivity = deliveryState { return webhookEnabled }
+        return false
+    }
+
+    private var progress: Double {
+        if case .waitingForInactivity(let value, _) = deliveryState { return value }
+        return 0
+    }
+
+    private var tooltip: String {
+        guard webhookEnabled else { return l10n["enable_webhook_tooltip"] }
+        if case .waitingForInactivity(_, let seconds) = deliveryState {
+            return String(format: l10n["webhook_status_waiting"], seconds)
+        }
+        return l10n["webhook_status_active"]
+    }
+
+    var body: some View {
+        Button {
+            webhookEnabled.toggle()
+        } label: {
+            ZStack {
+                Circle().fill(Palette.ink(hovering ? 0.2 : 0.08))
+                if webhookEnabled {
+                    if isWaiting {
+                        Circle()
+                            .stroke(Palette.ink(0.16), lineWidth: 2)
+                            .frame(width: 20, height: 20)
+                        Circle()
+                            .trim(from: 0, to: progress)
+                            .stroke(Palette.ink(0.75), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .frame(width: 20, height: 20)
+                            .rotationEffect(.degrees(-90))
+                            .animation(reduceMotion ? nil : .linear(duration: 1), value: progress)
+                    }
+                    if !reduceMotion {
+                        Circle()
+                            .stroke(Palette.ink(hovering ? 1 : 0.95), lineWidth: 2)
+                            .frame(width: 20, height: 20)
+                            .keyframeAnimator(initialValue: 0.0, trigger: activationEffect) { content, opacity in
+                                content.opacity(opacity)
+                            } keyframes: { _ in
+                                KeyframeTrack {
+                                    MoveKeyframe(1.0)
+                                    CubicKeyframe(0.0, duration: 0.72)
+                                }
+                            }
+                    }
+                }
+                Image(systemName: webhookEnabled
+                    ? "antenna.radiowaves.left.and.right"
+                    : "antenna.radiowaves.left.and.right.slash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Palette.ink(isWaiting ? 0.45 : (hovering ? 1 : 0.85)))
+                    .scaleEffect(reduceMotion ? 1 : (isWaiting ? 0.82 : 1))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.72), value: isWaiting)
+            }
+            .frame(width: NotchIconButton.circleSize, height: NotchIconButton.circleSize)
+            .scaleEffect(hovering && !reduceMotion ? 1.1 : 1)
+            .frame(width: NotchIconButton.hitSize, height: NotchIconButton.hitSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { h in withAnimation(NotchAnimation.micro) { hovering = h } }
+        .help(tooltip)
+        .accessibilityLabel(webhookEnabled ? l10n["disable_webhook_tooltip"] : l10n["enable_webhook_tooltip"])
+        .accessibilityIdentifier("webhookStatus")
+        .accessibilityValue(webhookEnabled ? tooltip : "")
+        .task(id: shouldPoll) {
+            deliveryState = nil
+            guard shouldPoll else { return }
+            while !Task.isCancelled {
+                if let forwarder = appState.webhookForwarder {
+                    let next = await forwarder.currentDeliveryState()
+                    guard !Task.isCancelled else { return }
+                    if case .waitingForInactivity = deliveryState, next == .active {
+                        activationEffect += 1
+                    }
+                    deliveryState = next
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+}
+
 /// The expanded header's buttons: remove idle cards (on the session list,
 /// while it has some), sound, Settings, and Quit, which asks once.
 private struct ExpandedHeaderControls: View {
@@ -1259,6 +1402,7 @@ private struct ExpandedHeaderControls: View {
             NotchIconButton(icon: soundEnabled ? "speaker.wave.2" : "speaker.slash", tooltip: soundEnabled ? l10n["mute"] : l10n["enable_sound_tooltip"]) {
                 soundEnabled.toggle()
             }
+            WebhookStatusButton(appState: appState)
             NotchIconButton(icon: "gearshape", tooltip: l10n["settings"]) {
                 SettingsWindowController.shared.show()
             }
@@ -1338,6 +1482,7 @@ struct QuitConfirmButton: View {
             if isArmed { AccessibilityNotification.Announcement(l10n["quit_confirm_hint"]).post() }
         }
         .help(armed ? l10n["quit_confirm_hint"] : l10n["quit"])
+        .accessibilityIdentifier("quitConfirmation")
         .accessibilityLabel(armed ? l10n["quit_confirm_hint"] : l10n["quit"])
     }
 }
@@ -1400,6 +1545,7 @@ private struct IdleIndicatorBar: View {
     let notchHeight: CGFloat
     let hasNotch: Bool
     let hovered: Bool
+    var appState: AppState
     @ObservedObject private var l10n = L10n.shared
     @AppStorage(SettingsKey.soundEnabled) private var soundEnabled = SettingsDefaults.soundEnabled
     @AppStorage(SettingsKey.defaultSource) private var defaultSource = SettingsDefaults.defaultSource
@@ -1432,6 +1578,7 @@ private struct IdleIndicatorBar: View {
                         NotchIconButton(icon: soundEnabled ? "speaker.wave.2" : "speaker.slash", tooltip: soundEnabled ? l10n["mute"] : l10n["enable_sound_tooltip"]) {
                             soundEnabled.toggle()
                         }
+                        WebhookStatusButton(appState: appState)
                         NotchIconButton(icon: "gearshape", tooltip: l10n["settings"]) {
                             SettingsWindowController.shared.show()
                         }
@@ -1439,6 +1586,7 @@ private struct IdleIndicatorBar: View {
                     }
                 }
                 .padding(.trailing, 6)
+                .fixedSize(horizontal: true, vertical: false)
                 .transition(.opacity)
             }
         }
@@ -3591,6 +3739,23 @@ struct CompactRightWingWidthKey: PreferenceKey {
     }
 }
 
+/// Shift the panel only by the space its expanded controls lack beside the notch.
+enum ExpandedHeaderLayout {
+    static func shift(contentWidth: CGFloat, panelWidth: CGFloat, windowWidth: CGFloat, notchWidth: CGFloat, hasNotch: Bool) -> CGFloat {
+        guard hasNotch, contentWidth > 0 else { return 0 }
+        let available = (panelWidth - notchWidth) / 2
+        let missing = max(0, contentWidth + SessionGroupingTabsLayout.notchGap - available)
+        return -min(missing, max(0, (windowWidth - panelWidth) / 2))
+    }
+}
+
+struct ExpandedRightWingWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// What the collapsed right wing draws for its sessions when session dots are
 /// on: one dot each, in the session list's order, up to `maxDots`, then a
 /// `+N` for the rest. A dot is filled in the session's status colour while
@@ -5565,6 +5730,7 @@ private struct SessionCard: View, Equatable {
                 await MainActor.run {
                     switch appState.surface {
                     case .sessionList, .completionCard:
+                        appState.webhookForwarder?.acknowledgeCompletion(sessionId: sessionId)
                         withAnimation(NotchAnimation.close) {
                             appState.surface = .collapsed
                         }

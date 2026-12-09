@@ -82,6 +82,60 @@ final class CollapsedRightWingLayoutTests: XCTestCase {
         await drain(state)
     }
 
+    func testWebhookAndSessionDotsKeepTheNotchClear() async throws {
+        suite.set(true, forKey: SettingsKey.webhookEnabled)
+        for dots in [false, true] {
+            suite.set(dots, forKey: SettingsKey.showSessionDots)
+            for (glance, chip) in [(false, false), (true, false), (true, true)] {
+                let state = try await collapsedState(glance: glance, chip: chip)
+                if dots {
+                    for index in 0..<6 {
+                        var extra = SessionSnapshot()
+                        extra.source = "claude"
+                        extra.cwd = "/tmp/session-\(index)"
+                        state.sessions["extra-\(index)"] = extra
+                    }
+                    state.refreshDerivedState()
+                }
+                let geometry = try renderedGeometry(state)
+                let name = "dots=\(dots) glance=\(glance) chip=\(chip)"
+                XCTAssertNil(geometry.intrusion, "\(name): content intrudes into the notch")
+                XCTAssertLessThanOrEqual(geometry.barRight, 620, "\(name): bar overflows the panel")
+                XCTAssertGreaterThanOrEqual(geometry.barLeft, 0, "\(name): bar overflows the panel")
+                await drain(state)
+            }
+        }
+    }
+
+    func testExpandedHeaderKeepsIdleRemovalAndWebhookBesideTheNotch() async throws {
+        suite.set(true, forKey: SettingsKey.webhookEnabled)
+        suite.set(true, forKey: SettingsKey.showSessionDots)
+        let state = try await collapsedState(glance: false, chip: false)
+        for index in 0..<6 {
+            var session = SessionSnapshot()
+            session.source = "claude"
+            session.cwd = "/tmp/idle-\(index)"
+            state.sessions["idle-\(index)"] = session
+        }
+        state.refreshDerivedState()
+        XCTAssertTrue(state.removableIdleSessions.any(desktopOnly: false))
+        state.surface = .sessionList
+
+        let geometry = try renderedGeometry(state)
+        XCTAssertNil(geometry.intrusion, "Expanded controls must not draw under the notch")
+        XCTAssertLessThanOrEqual(geometry.barRight, 620)
+        XCTAssertGreaterThanOrEqual(geometry.barLeft, 0)
+        await drain(state)
+    }
+
+
+    func testExpandedShiftUsesOnlyAvailableWindowSpace() {
+        XCTAssertEqual(ExpandedHeaderLayout.shift(contentWidth: 180, panelWidth: 580, windowWidth: 620, notchWidth: 185, hasNotch: true), 0)
+        XCTAssertEqual(ExpandedHeaderLayout.shift(contentWidth: 210, panelWidth: 580, windowWidth: 620, notchWidth: 185, hasNotch: true), -16.5)
+        XCTAssertEqual(ExpandedHeaderLayout.shift(contentWidth: 240, panelWidth: 580, windowWidth: 620, notchWidth: 185, hasNotch: true), -20)
+        XCTAssertEqual(ExpandedHeaderLayout.shift(contentWidth: 240, panelWidth: 580, windowWidth: 620, notchWidth: 185, hasNotch: false), 0)
+    }
+
     // MARK: - Fixture
 
     private func collapsedState(glance: Bool, chip: Bool) async throws -> AppState {
