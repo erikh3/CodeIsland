@@ -1089,17 +1089,24 @@ enum SessionLiveOutputDisplay {
 /// text, and gives way when the bar is narrower still.
 struct CompactContextLabel: View {
     let text: String
+    var isSessionTitle = false
 
     static let fontSize: CGFloat = 11
     static let maxWidth: CGFloat = 120
 
     var body: some View {
-        Text(text)
-            .font(.system(size: Self.fontSize, weight: .medium, design: .monospaced))
-            .foregroundStyle(Palette.ink(0.8))
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .huggingWidth(upTo: Self.maxWidth)
+        Group {
+            if isSessionTitle {
+                SessionTitleText(title: text, fontSize: Self.fontSize, weight: .medium, color: Palette.ink(0.8))
+            } else {
+                Text(text)
+                    .font(.system(size: Self.fontSize, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.ink(0.8))
+            }
+        }
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .huggingWidth(upTo: Self.maxWidth)
     }
 }
 
@@ -1130,6 +1137,11 @@ private struct CompactToolStatus: View {
         )
     }
 
+    private var projectLabelIsSessionTitle: Bool {
+        guard let session = displaySession, session.sessionLabel != nil else { return false }
+        return session.headline(showProjectName: showProjectName).kind == .sessionTitle
+    }
+
     @State private var shownTool: String?
     @State private var shownDesc: String?
     @State private var lingerTimer: Timer?
@@ -1150,7 +1162,7 @@ private struct CompactToolStatus: View {
         HStack(spacing: 5) {
             // Project name — shown whenever the session is not idle
             if isWorking, let project = projectName {
-                CompactContextLabel(text: project)
+                CompactContextLabel(text: project, isSessionTitle: projectLabelIsSessionTitle)
                     .id("center-project-\(displaySessionId ?? "")")
                     .transition(.opacity)
             }
@@ -2254,12 +2266,19 @@ private struct NotchCardContextRow: View {
                 session: session,
                 showProjectName: showProjectName
             ) {
-                Text(label)
-                    .font(.system(size: type.body, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Palette.ink(0.9))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(2)
+                Group {
+                    if session?.sessionLabel == label,
+                       session?.headline(showProjectName: showProjectName).kind == .sessionTitle {
+                        SessionTitleText(title: label, fontSize: type.body, color: Palette.ink(0.9))
+                    } else {
+                        Text(label)
+                            .font(.system(size: type.body, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Palette.ink(0.9))
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(2)
             }
             if let branch = branchLabel {
                 HStack(spacing: 2) {
@@ -4725,6 +4744,11 @@ struct SessionIdentityLine: View, Equatable {
                     color: projectColor
                 )
                 .layoutPriority(2)
+            } else if headline.kind == .sessionTitle {
+                SessionTitleText(title: headline.text, fontSize: projectFontSize, color: projectColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(2)
             } else {
                 // Project name hidden: no folder link and no path tooltip either,
                 // or hovering the card would still reveal it.
@@ -4759,11 +4783,15 @@ struct SessionIdentityLine: View, Equatable {
                     }
 
                     if let sessionLabel = headline.trailingSessionLabel {
-                        Text("#\(sessionLabel)")
-                            .font(.system(size: sessionFontSize, weight: .medium, design: .monospaced))
-                            .foregroundStyle(sessionColor)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        SessionTitleText(
+                            title: sessionLabel,
+                            fontSize: sessionFontSize,
+                            weight: .medium,
+                            color: sessionColor,
+                            hashPrefix: true
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     }
                 }
                 .layoutPriority(1)
@@ -5577,12 +5605,19 @@ private struct SessionCard: View, Equatable {
             HStack(spacing: 8) {
                 MascotView(source: session.mascotSource, status: session.status, size: 18)
                     .frame(width: 22)
-                Text(session.headline(showProjectName: showProjectName).text)
-                    .font(.system(size: fontSize, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Palette.ink(0.92))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: compactProjectWidth, alignment: .leading)
+                let headline = session.headline(showProjectName: showProjectName)
+                Group {
+                    if headline.kind == .sessionTitle {
+                        SessionTitleText(title: headline.text, fontSize: fontSize, color: Palette.ink(0.92))
+                    } else {
+                        Text(headline.text)
+                            .font(.system(size: fontSize, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Palette.ink(0.92))
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: compactProjectWidth, alignment: .leading)
                 Text(status.label)
                     .font(.system(size: CompactSessionRowMetrics.statusFontSize(fontSize), weight: .bold, design: .monospaced))
                     .foregroundStyle(status.color)
