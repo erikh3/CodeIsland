@@ -128,17 +128,15 @@ final class PanelChromeTests: XCTestCase {
     }
 
     func testQuitPillFitsBesideTheNotchInEveryLanguage() {
-        // Expanded header, narrowest panel, 185pt notch: the right wing holds
-        // three 24pt buttons, the pill, 4pt gaps and 6pt trailing padding.
-        let headerRoom = (580 - 185) / 2 - 6 - 3 * NotchIconButton.hitSize - 3 * 4 - SessionGroupingTabsLayout.notchGap
-        // The hovered idle bar (no sessions) is only a wing plus 40pt wider
-        // than the notch on each side: mascot + 102 for its right side.
-        let idleRoom = (26 + 102) - 6 - 2 * NotchIconButton.hitSize - 2 * 4
+        let availableHeader = (620 - 185) / 2 - SessionGroupingTabsLayout.notchGap
+        let expandedButtons = 4 * NotchIconButton.hitSize + 4 * 4 + 6
+        let idlePanel = NotchWidthMetrics.idlePanelWidth(notchWidth: 185, compactWingWidth: 40, hovered: true)
+        let idleRoom = (idlePanel - 185) / 2 - 3 * NotchIconButton.hitSize - 3 * 4 - 6
         for (lang, table) in L10n.strings {
             let text = table["quit_confirm"] ?? ""
             XCTAssertFalse(text.isEmpty, "\(lang) has no quit_confirm")
             let width = QuitConfirmButton.pillWidth(for: text)
-            XCTAssertLessThanOrEqual(width, headerRoom, "\(lang) \"\(text)\" crowds the header")
+            XCTAssertLessThanOrEqual(width + expandedButtons, availableHeader, "\(lang) \"\(text)\" crowds the header")
             XCTAssertLessThanOrEqual(width, idleRoom, "\(lang) \"\(text)\" runs past the idle bar")
             XCTAssertFalse((table["quit_confirm_hint"] ?? "").isEmpty, "\(lang) has no quit_confirm_hint")
         }

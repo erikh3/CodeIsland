@@ -223,6 +223,22 @@ final class NotchPanelViewTests: XCTestCase {
 
 }
 
+final class IdlePanelWidthTests: XCTestCase {
+    func testHoverFitsTheButtonsAndQuitConfirmationBesideTheNotch() {
+        let notch: CGFloat = 185
+        let wing: CGFloat = 41
+        let collapsed = NotchWidthMetrics.idlePanelWidth(notchWidth: notch, compactWingWidth: wing, hovered: false)
+        let hovered = NotchWidthMetrics.idlePanelWidth(notchWidth: notch, compactWingWidth: wing, hovered: true)
+        XCTAssertEqual(collapsed, notch + 2 * wing)
+        let rightSide = (hovered - notch) / 2
+        XCTAssertGreaterThanOrEqual(rightSide, 13 + 8 + 4 * NotchIconButton.hitSize + 3 * 4 + 6)
+        for (language, table) in L10n.strings {
+            let width = QuitConfirmButton.pillWidth(for: table["quit_confirm"] ?? "")
+            XCTAssertGreaterThanOrEqual(rightSide, 3 * NotchIconButton.hitSize + 3 * 4 + width + 6, language)
+        }
+    }
+}
+
 // MARK: - Hover phase state machine (PR #208)
 
 final class NotchHoverInteractionTests: XCTestCase {
