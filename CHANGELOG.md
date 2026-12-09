@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### English
+- Preserve parent-owned OMP child observation for task, seance, Eval/workpool, custom agents and clones. Nested children retain root attribution. New runs reopen completed rows, and duplicate starts preserve active tools.
+- OMP session switching and renaming update existing cards. Phased todo lists appear in the task-progress bar. Ask races the island against the native terminal dialog.
+- OMP extension v25 includes upstream failed-turn reporting for root and parent-observed child sessions. Restart OMP or use `/reload` after installing.
+- Keep the latest tool intent visible through thinking gaps. The moving highlight spans the full text width without shifting glyphs.
+- Preserve Herdr blocked-state subscriptions and exact pane/workspace focus.
+- Webhooks can wait for inactivity, send immediately on lock and exclude child sessions. Answered requests and viewed completions cancel delayed notifications. Webhooks have their own Settings page and toolbar toggle.
+- Avatar glyphs use the bundled Nerd Font. Emoji and glyph titles omit the hash prefix. Title layout respects upstream sizing and themes.
+- Outside clicks collapse question cards without answering them. Approval cards stay open.
+- Launch through AppKit with Settings and standard text-editing commands.
+
+### 中文
+- 保留父会话侧的 OMP 子会话观察，支持 task、seance、Eval/workpool、自定义代理和克隆。嵌套子会话保留根会话归属；新一轮重新显示已完成的行，重复启动事件不重置工具状态。
+- OMP 会话切换和重命名更新现有卡片，分阶段 todo 显示在任务进度条中。提问在灵动岛和原生终端对话框之间竞速。
+- OMP 扩展 v25 保留上游错误回合上报，并覆盖父会话观察的子会话。安装后重启 OMP 或使用 `/reload`。
+- 思考空隙保留最近一次工具 intent，移动高亮覆盖文字全宽，不偏移字形。
+- 保留 Herdr 阻塞状态订阅及准确的面板和工作区聚焦。
+- Webhook 支持空闲延迟、锁屏立即发送及排除子会话。已回答请求和已查看完成卡片取消延迟通知；提供独立设置页面和工具栏开关。
+- 头像字形使用随包附带的 Nerd Font。以 emoji 或字形开头的标题省略井号，并遵循上游布局及主题。
+- 面板外点击收起提问卡片但不作答，审批卡片保持打开。
+- 使用 AppKit 启动，保留设置及标准文本编辑命令。
+
+
 ## [v1.0.43] - 2026-12-03
 
 ### English
