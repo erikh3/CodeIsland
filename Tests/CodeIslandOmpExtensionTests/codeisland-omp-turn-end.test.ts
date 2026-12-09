@@ -210,18 +210,18 @@ describe("a turn ends once, at the agent_end OMP does not go on from (#386)", ()
   });
 
   test("a subagent's turn ends the same way, still under its parent", async () => {
-    const parent = session("main-1", { kind: "main", id: "Main", name: "main", depth: 0 });
-    const child = session("sub-1", { kind: "sub", id: "0-Explore", name: "explore", depth: 1, parentId: "Main" });
+    const parent = session("main-turn-child", { kind: "main", id: "Main", name: "main", depth: 0 });
+    const child = session("sub-turn-child", { kind: "sub", id: "0-Explore", name: "explore", depth: 1, parentId: "Main" });
 
     await parent("session_start");
     await child("session_start");
     await child("agent_end", { messages: [user("look"), failed], willContinue: true });
     await child("agent_end", { messages: [user("look"), failed, reply("found")] });
 
-    const payloads = await payloadsFor("pi-sub-1", 2);
-    expect(eventNames(payloads)).toEqual(["SessionStart", "Stop"]);
+    const payloads = await payloadsFor("pi-sub-turn-child", 2);
+    expect(eventNames(payloads)).toEqual(["SubagentStart", "Stop"]);
     for (const payload of payloads) {
-      expect(payload).toMatchObject({ _parent_session_id: "pi-main-1", agent_type: "explore" });
+      expect(payload).toMatchObject({ _parent_session_id: "pi-main-turn-child", agent_type: "explore" });
     }
     expect(payloads[1]).toMatchObject({ last_assistant_message: "found" });
   });
@@ -270,6 +270,7 @@ describe("a turn that failed ends as a failure (#404)", () => {
       _parent_session_id: "pi-main-fail",
       agent_type: "task",
     });
+    expect(stop.session_title).toBe("Subagent \u00B7 0-Task");
   });
 
   test("reads a failed turn off its last assistant message", () => {

@@ -287,6 +287,20 @@ describe("OMP Ask racing settlement", () => {
     expect("mergeCallAndResult" in tool!).toBe(false);
   });
 
+  test("uses the internal renderer when OMP exposes Text but no native renderer", () => {
+    class FakeText {
+      constructor(readonly text: string) {}
+    }
+    const tool = registerAskTool({ Text: FakeText });
+    const renderCall = tool!.renderCall as (args: unknown) => FakeText;
+    const renderResult = tool!.renderResult as (result: unknown) => FakeText;
+
+    expect(tool!.mergeCallAndResult).toBe(true);
+    expect(renderCall({ questions: [{ question: "Choose", options: [{ label: "First" }] }] }).text)
+      .toBe("Ask: Choose\n  ○ First");
+    expect(renderResult({ content: [{ type: "text", text: "Selected" }] }).text).toBe("Selected");
+  });
+
   test("reuses the native Ask renderer when OMP still exports it", () => {
     const renderer = {
       mergeCallAndResult: true,
