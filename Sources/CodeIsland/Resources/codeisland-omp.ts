@@ -1,5 +1,5 @@
 // CodeIsland pi extension
-// version: v12
+// version: v25
 // OMP-compatible install
 
 /**
@@ -10,12 +10,11 @@
  * `CODEISLAND_SOCKET_PATH` overrides the socket path, as it does for the app.
  * Nothing is sent to a socket this user does not own (`socketIsOwnedByUser`).
  *
- * Subagent sessions (task tool, eval `agent()`, `/tan` clones):
- *   OMP runs them in-process and rebinds this extension to each one. A
- *   subagent's payloads carry `_parent_session_id` (the spawning session's
- *   CodeIsland session id) and `agent_type`, so CodeIsland can fold it into
- *   the parent's card or hide it (Agent Sub-Sessions), and never rings the
- *   completion sound for a subagent's turn — only the parent's (#378).
+ * Subagent sessions (task, seance, Eval agent/workpool, and depth-zero clones):
+ *   The root observes child sessions without loading extensions in them.
+ *   Canonical parent metadata keeps merge, separate and hide behavior consistent.
+ *   Named advisors show only queued/in-flight review work, not configured readiness.
+ *   Completion and judge handles are not child sessions.
  *
  * Turn end (#386):
  *   `agent_end` ends one run, not the turn: OMP 17.0.2+ marks a run it goes
@@ -25,10 +24,8 @@
  *   "interrupted"`, which CodeIsland ends without the completion chime.
  *
  * Failed turn (#404):
- *   A turn that ends on an error rather than a reply (a provider error, an
- *   overloaded or unknown model, retries run out) is sent as a StopFailure
- *   carrying OMP's reason, as Claude Code reports one: CodeIsland rings its
- *   error sound and marks the card, instead of "done".
+ *   A terminal provider error is sent as StopFailure with its reason. Child
+ *   failures retain their parent metadata and do not rename the root session.
  */
 
 import { execFile, execFileSync } from "node:child_process";
@@ -183,6 +180,18 @@ const AGENT_CARDS_KEY = "__codeislandOmpAgentCards";
 export function ompAgentCards(): Map<string, string> {
   const g = globalThis as typeof globalThis & { [AGENT_CARDS_KEY]?: Map<string, string> };
   return (g[AGENT_CARDS_KEY] ??= new Map());
+}
+
+interface OmpChildObserver {
+  attach(ref: OmpAgentRef, agentType?: string): boolean;
+  finish(agentId: string): void;
+}
+
+const CHILD_OBSERVERS_KEY = "__codeislandOmpChildObservers";
+
+function ompChildObservers(): Map<string, OmpChildObserver> {
+  const g = globalThis as typeof globalThis & { [CHILD_OBSERVERS_KEY]?: Map<string, OmpChildObserver> };
+  return (g[CHILD_OBSERVERS_KEY] ??= new Map());
 }
 
 /** Fallback `agent_type` for a subagent whose agent name is unknown. */
@@ -397,13 +406,7 @@ export function interruptedByUser(messages: readonly unknown[]): boolean {
   return last?.stopReason === "aborted" && last.errorMessage === "Interrupted by user";
 }
 
-/**
- * Why the turn ended on an error instead of a reply, or undefined when it did
- * not (#404): OMP ends a run whose request failed — a provider error, an
- * overloaded or unknown model, its retries run out — on an assistant message
- * with `stopReason: "error"` and the reason in its `errorMessage`; empty
- * when it gave none. OMP's own Warp bridge reads a failed turn the same way.
- */
+/** Returns the last assistant error, or undefined when the turn did not fail. */
 export function turnFailure(messages: readonly unknown[]): string | undefined {
   const last = lastAssistant(messages);
   if (last?.stopReason !== "error") return undefined;
@@ -509,9 +512,237 @@ export function classifyCodeIslandAskResponse(
   };
 }
 
+// Child identity resolution
+
+/**
+ * Discriminated union for OMP session identity.
+ *
+ * - `root`: top-level OMP session
+ * - `subagent`: confirmed task child routed to its top-level session
+ * - `unresolved`: registry lineage is incomplete; the caller should retry
+ */
+export type OmpSessionIdentity =
+  | { kind: "root"; sessionId: string }
+  | { kind: "subagent"; sessionId: string; rootSessionId: string; agentId: string; agentType: string; parentAgentId: string }
+  | { kind: "unresolved" };
+
+interface OmpSessionManager {
+  getSessionId(): string;
+}
+
+interface OmpRegistrySession {
+  sessionManager: OmpSessionManager & { getCwd?(): string };
+  subscribe?(listener: (event: Record<string, unknown>) => void): () => void;
+  model?: { id: string; provider: string };
+  thinkingLevel?: string;
+  getAdvisorStats?(): { advisors?: { name: string; status: string; sessionId?: string; model?: { id: string; provider: string } }[] };
+  isStreaming?: boolean;
+  getAdvisorStatusOverview?(): { advisors: { name: string; status: string; yielded: boolean; backlog: number; isPaused: boolean }[] };
+}
+
+interface OmpAgentRef {
+  id: string;
+  kind: "main" | "sub" | "advisor";
+  parentId?: string;
+  displayName?: string;
+  history?: { agent?: string };
+  session: OmpRegistrySession | null;
+  /** Lifecycle state: running | idle (live) | parked (disposed) | aborted (killed). */
+  status?: "running" | "idle" | "parked" | "aborted";
+}
+
+/** Registry lifecycle notification (subset of OMP's RegistryEvent). */
+interface OmpRegistryEvent {
+  type: "registered" | "status_changed" | "metadata_changed" | "removed";
+  ref: OmpAgentRef;
+}
+
+interface OmpAgentRegistry {
+  get(id: string): OmpAgentRef | undefined;
+  list?(): OmpAgentRef[];
+  /** Subscribe to lifecycle changes; returns an unsubscribe handle. Absent on older OMP. */
+  onChange?(listener: (event: OmpRegistryEvent) => void): () => void;
+}
+
+interface ObservedOmpChild {
+  ref: OmpAgentRef;
+  session: OmpRegistrySession;
+  identity: OmpSessionIdentity & { kind: "subagent" };
+  parentSessionId: string;
+  cwd: string;
+  active: boolean;
+  continuedReply?: string;
+  tail: Promise<unknown>;
+  unsubscribe: () => void;
+}
+
+
+/**
+ * Identity of the agent the current session runs, exposed by OMP as
+ * `ctx.agent` (PR #13314): whether this session is the top-level agent or a
+ * subagent, plus its registry id, agent definition name, task depth and parent.
+ */
+export interface OmpAgentContext {
+  kind: "main" | "sub";
+  id: string;
+  name: string;
+  depth: number;
+  parentId?: string;
+}
+
+/**
+ * Walks the registry parent chain from `startId` up to the top-level `main`
+ * agent and returns its session id. Undefined when the lineage is incomplete
+ * (a parent is not yet registered), signalling the caller to retry later.
+ */
+function resolveRootSessionId(
+  startId: string,
+  registry: OmpAgentRegistry,
+): string | undefined {
+  const visited = new Set<string>([startId]);
+  let ancestor = registry.get(startId);
+  if (!ancestor) return undefined;
+  while (ancestor.kind !== "main") {
+    const parentId = ancestor.parentId;
+    if (!parentId || visited.has(parentId)) return undefined;
+    visited.add(parentId);
+    const parent = registry.get(parentId);
+    if (!parent) return undefined;
+    ancestor = parent;
+  }
+  return ancestor.session?.sessionManager.getSessionId();
+}
+
+/**
+ * Resolves OMP ancestry from the running agent's identity (`ctx.agent`).
+ *
+ * A `main` agent is the top-level session (root). A `sub` agent routes to its
+ * top-level session id, resolved by walking the registry parent chain, since
+ * `ctx.agent` carries only the immediate parent's registry id, not session ids.
+ * Returns `unresolved` when that chain is not yet fully registered.
+ */
+export function resolveOmpIdentity(
+  sessionManager: OmpSessionManager,
+  registry: OmpAgentRegistry,
+  agent: OmpAgentContext,
+): OmpSessionIdentity {
+  const sessionId = sessionManager.getSessionId();
+  if (agent.kind === "main") return { kind: "root", sessionId };
+  const rootSessionId = resolveRootSessionId(agent.id, registry);
+  if (!rootSessionId) return { kind: "unresolved" };
+  return {
+    kind: "subagent",
+    sessionId,
+    rootSessionId,
+    agentId: agent.id,
+    agentType: agent.name,
+    parentAgentId: agent.parentId ?? agent.id,
+  };
+}
+
+// Todo to task-progress bridge
+
+/** Status vocabulary of OMP's `todo` tool (see pi-coding-agent tools/todo.ts). */
+type OmpTodoStatus = "pending" | "in_progress" | "completed" | "abandoned" | "blocked";
+
+/** One task row inside a todo phase, as carried by the tool result `details`. */
+interface OmpTodoTask {
+  content: string;
+  status: OmpTodoStatus;
+  blocker?: string;
+}
+
+/** A named phase of the todo list (OMP groups tasks into phases). */
+interface OmpTodoPhase {
+  name: string;
+  tasks: OmpTodoTask[];
+}
+
+/**
+ * Collapse OMP's five-state todo vocabulary onto the three states CodeIsland's
+ * checklist understands (`pending` / `in_progress` / `completed`).
+ *
+ * - `abandoned` is settled work the agent gave up on: mapped to `completed` so
+ *   it stays counted in the segmented bar's total and lets a finished list fade
+ *   instead of reading as permanently stuck.
+ * - `blocked` is neither done nor active: mapped to `pending`.
+ */
+function mapTodoStatus(status: string): "pending" | "in_progress" | "completed" {
+  switch (status) {
+    case "in_progress":
+      return "in_progress";
+    case "completed":
+    case "abandoned":
+      return "completed";
+    default:
+      return "pending";
+  }
+}
+
+/**
+ * Flatten OMP's phased todo state into the flat `{ todos: [...] }` snapshot that
+ * CodeIsland's `TodoWrite` path already ingests (→ a full list replace).
+ *
+ * OMP's `todo` tool is op-based (`init` / `start` / `done` / …) and sends only
+ * one op per call, but every result carries the whole post-op state in
+ * `details.phases`, so forwarding that snapshot keeps CodeIsland in sync without
+ * replaying individual ops. Multi-phase lists prefix the phase name onto each
+ * task (`Phase: task`) to preserve the grouping the TUI shows; a single phase
+ * (the default `Tasks` bucket for a flat `items` list) is left bare.
+ *
+ * An `init` with no items (or any op that clears all tasks) yields
+ * `details.phases = []`. Returning `{ todos: [] }` for that case lets CodeIsland
+ * clear the progress bar, rather than leaving stale items from a prior list.
+ * Only `undefined` (tool has never run / details absent) returns `null` to
+ * signal "nothing to forward".
+ */
+export function ompTodoSnapshot(
+  phases: readonly OmpTodoPhase[] | undefined,
+): { todos: { content: string; status: string }[] } | null {
+  if (phases === undefined) return null;
+  if (phases.length === 0) return { todos: [] };
+  const multiPhase = phases.length > 1;
+  const todos = phases.flatMap((phase) =>
+    phase.tasks.map((task) => ({
+      content: multiPhase && phase.name ? `${phase.name}: ${task.content}` : task.content,
+      status: mapTodoStatus(task.status),
+    })),
+  );
+  return { todos };
+}
+
 // ── Extension ─────────────────────────────────────────────────────────────────
 
-export default function codeislandExtension(pi: ExtensionAPI) {
+export default function codeislandExtension(
+  pi: ExtensionAPI,
+  sendFn: (payload: object) => Promise<boolean> = sendToSocket,
+) {
+  const agentRegistry: OmpAgentRegistry | null = (pi.pi as { AgentRegistry?: { global?: () => OmpAgentRegistry } } | undefined)?.AgentRegistry?.global?.() ?? null;
+
+  const fallbackAskToolRenderer = {
+    mergeCallAndResult: true,
+    renderCall(args: { questions?: RawQuestion[] }) {
+      const questions = Array.isArray(args.questions) ? args.questions : [];
+      const lines = questions.flatMap((question) => [
+        `Ask: ${question.question}`,
+        ...question.options.map((option) => `  ○ ${option.label}`),
+      ]);
+      return new pi.pi.Text(lines.join("\n") || "Ask", 0, 0);
+    },
+    renderResult(result: AgentToolResult<CompatibleAskToolDetails>) {
+      const text = result.content
+        .filter((content): content is { type: "text"; text: string } => content.type === "text")
+        .map((content) => content.text)
+        .join("\n");
+      return new pi.pi.Text(text || "Ask completed", 0, 0);
+    },
+  };
+  const nativeAskToolRenderer = (pi.pi as typeof pi.pi & {
+    askToolRenderer?: typeof fallbackAskToolRenderer;
+  }).askToolRenderer;
+  const askToolRenderer = nativeAskToolRenderer ?? (
+    typeof pi.pi.Text === "function" ? fallbackAskToolRenderer : undefined
+  );
   class ToolAbortError extends Error {
     override name = "ToolAbortError";
   }
@@ -524,74 +755,472 @@ export default function codeislandExtension(pi: ExtensionAPI) {
    * "answered externally" heuristic from auto-denying while the card is visible.
    */
   const pendingPermissionSessions = new Set<string>();
-  /** Sessions for which CodeIsland has already received SessionStart. */
+  /** Sessions for which CodeIsland has already received SessionStart/SubagentStart. */
   const startedSessions = new Set<string>();
-  /** A subagent session's parent card, kept once found so it never flips back. */
-  const parentCards = new Map<string, string>();
+  /** Confirmed subagent identities, keyed by raw provider session ID. */
+  const identityCache = new Map<string, OmpSessionIdentity & { kind: "subagent" }>();
+  /** Root session currently represented by this extension process. */
+  let activeRootSessionId: string | null = null;
+  /**
+   * Confirmed subagents we have emitted SubagentStart for, keyed by registry
+   * agent id. Drives the registry-driven SubagentStop teardown below.
+   */
+  const subagentByAgentId = new Map<string, OmpSessionIdentity & { kind: "subagent" }>();
+  /** Last cwd seen per subagent, for the SubagentStop payload. */
+  const subagentCwd = new Map<string, string>();
+  /** Immediate parent session captured for each fallback child. */
+  const subagentParentSessionIds = new Map<string, string>();
+  /** Agent ids already torn down, so a removed+parked pair cannot double-emit. */
+  const stoppedAgentIds = new Set<string>();
   /** A turn's latest reply, per session, while OMP goes on with it (#386). */
   const continuedReplies = new Map<string, string>();
+  const observedChildren = new Map<string, ObservedOmpChild>();
+  const observedAdvisors = new Map<string, ObservedOmpChild>();
+  const observerSubscriptions: (() => void)[] = [];
+  let observerRootId: string | undefined;
 
-  /**
-   * Record which CodeIsland session this agent runs, for its subagents to
-   * find. Only from lifecycle events: there `ctx.agent` is this session's own
-   * agent, while tool events can name an advisor working on its behalf.
-   */
-  function registerAgentCard(ctx: ExtensionContext, sessionId: string): void {
-    const agent = ompAgentIdentity(ctx);
-    if (agent) ompAgentCards().set(agent.id, `pi-${sessionId}`);
+  function childPayload(child: ObservedOmpChild, extra: Record<string, unknown>) {
+    return {
+      ...buildEvent(child.identity, child.cwd, extra),
+      _parent_session_id: `pi-${child.parentSessionId}`,
+      ...(child.session.model ? { model: `${child.session.model.provider}/${child.session.model.id}` } : {}),
+      ...(child.session.thinkingLevel ? { reasoning_effort: child.session.thinkingLevel } : {}),
+    };
   }
 
-  function unregisterAgentCard(ctx: ExtensionContext, sessionId: string): void {
-    const agent = ompAgentIdentity(ctx);
-    const cards = ompAgentCards();
-    // A newer session may already own the id (`/new` keeps "Main").
-    if (agent && cards.get(agent.id) === `pi-${sessionId}`) cards.delete(agent.id);
+  function enqueueChild(child: ObservedOmpChild, extra: Record<string, unknown>) {
+    child.tail = child.tail.then(() => sendFn(childPayload(child, extra)));
   }
 
-  /**
-   * For a subagent session, the parent's CodeIsland session and the agent it
-   * runs (#378). Untagged while the parent is unknown — its extension has not
-   * registered yet — rather than guessed.
-   */
-  function subagentTag(ctx: ExtensionContext, sessionId: string): Record<string, unknown> {
-    const agent = ompAgentIdentity(ctx);
-    if (agent?.kind !== "sub" || !agent.parentId) return {};
-    const card = `pi-${sessionId}`;
-    let parent = parentCards.get(card);
-    if (!parent) {
-      const registered = ompAgentCards().get(agent.parentId);
-      // An advisor reaches its own session's tool handlers as a subagent of
-      // that very session: the event is the session's own, not a child's.
-      if (!registered || registered === card) return {};
-      parent = registered;
-      parentCards.set(card, parent);
+  function startChildRun(child: ObservedOmpChild) {
+    if (child.active) return;
+    child.active = true;
+    child.continuedReply = undefined;
+    enqueueChild(child, { hook_event_name: "SubagentStart" });
+  }
+
+  function finishChildRun(child: ObservedOmpChild, messages: readonly unknown[] = []) {
+    if (!child.active) return;
+    child.active = false;
+    const interrupted = interruptedByUser(messages);
+    const failure = interrupted ? undefined : turnFailure(messages);
+    const lastMessage = failure !== undefined
+      ? failure
+      : extractLastAssistantText(messages) || child.continuedReply || "";
+    child.continuedReply = undefined;
+    enqueueChild(child, {
+      hook_event_name: failure !== undefined ? "StopFailure" : "Stop",
+      last_assistant_message: lastMessage || undefined,
+      ...(interrupted ? { stop_reason: "interrupted" } : {}),
+    });
+  }
+
+  function removeObservedChild(agentId: string) {
+    const child = observedChildren.get(agentId);
+    if (!child) return;
+    child.unsubscribe();
+    observedChildren.delete(agentId);
+    for (const [key, advisor] of observedAdvisors) {
+      if (advisor.ref.parentId !== agentId) continue;
+      finishChildRun(advisor);
+      enqueueChild(advisor, { hook_event_name: "SessionEnd" });
+      observedAdvisors.delete(key);
     }
-    return { _parent_session_id: parent, agent_type: agent.name ?? DEFAULT_SUBAGENT_TYPE };
+    enqueueChild(child, { hook_event_name: "SubagentStop" });
+    enqueueChild(child, { hook_event_name: "SessionEnd" });
   }
 
-  /** An event payload for the session `ctx` belongs to. */
-  function payload(
-    ctx: ExtensionContext,
-    sessionId: string,
+  function observeChildEvent(child: ObservedOmpChild, event: Record<string, unknown>) {
+    if (observedChildren.get(child.ref.id) !== child) return;
+    switch (event.type) {
+      case "agent_start":
+        startChildRun(child);
+        enqueueChild(child, { hook_event_name: "UserPromptSubmit" });
+        break;
+      case "tool_execution_start": {
+        if (!child.active) return;
+        const name = typeof event.toolName === "string" ? event.toolName : "";
+        const input = event.args && typeof event.args === "object" ? { ...event.args } : {};
+        enqueueChild(child, {
+          hook_event_name: "PreToolUse",
+          tool_name: displayToolName(name),
+          tool_input: input,
+          tool_use_id: event.toolCallId,
+          ...(event.intent ? { intent: event.intent } : {}),
+        });
+        break;
+      }
+      case "tool_execution_end":
+        if (!child.active) return;
+        enqueueChild(child, {
+          hook_event_name: event.isError === true ? "PostToolUseFailure" : "PostToolUse",
+          tool_name: typeof event.toolName === "string" ? displayToolName(event.toolName) : undefined,
+          tool_use_id: event.toolCallId,
+          is_error: event.isError === true,
+        });
+        break;
+      case "agent_end": {
+        if (!child.active) break;
+        const messages = Array.isArray(event.messages) ? event.messages : [];
+        if (event.isTerminal === false || event.willContinue === true) {
+          const reply = extractLastAssistantText(messages);
+          if (reply) child.continuedReply = reply;
+        } else {
+          finishChildRun(child, messages);
+        }
+        break;
+      }
+      case "auto_compaction_start":
+      case "manual_compaction_start":
+        if (child.active) enqueueChild(child, { hook_event_name: "PreCompact" });
+        break;
+      case "auto_compaction_end":
+      case "manual_compaction_end":
+        if (child.active) enqueueChild(child, { hook_event_name: "PostCompact" });
+        break;
+    }
+    syncAdvisors(child.ref.id, child.session);
+  }
+
+  function attachObservedChild(ref: OmpAgentRef, agentType?: string): boolean {
+    if (!agentRegistry || !observerRootId || ref.kind === "main" || !ref.session?.subscribe) return false;
+    if (ref.status === "parked" || ref.status === "aborted") return false;
+    const root = resolveRootSessionId(ref.id, agentRegistry);
+    if (root !== activeRootSessionId) return false;
+    const existing = observedChildren.get(ref.id);
+    if (existing?.session === ref.session) {
+      if (agentType) existing.identity.agentType = agentType;
+      return true;
+    }
+    if (existing) removeObservedChild(ref.id);
+    const parentId = ref.parentId;
+    if (!parentId) return false;
+    const parentSessionId = agentRegistry.get(parentId)?.session?.sessionManager.getSessionId()
+      ?? ompAgentCards().get(parentId);
+    if (!parentSessionId) return false;
+    const session = ref.session;
+    const subscribe = session.subscribe;
+    if (!subscribe) return false;
+    const sessionId = session.sessionManager.getSessionId();
+    if (sessionId === parentSessionId) return false;
+    ompAgentCards().set(ref.id, sessionId);
+    const child = {
+      ref, session,
+      identity: { kind: "subagent" as const, sessionId, rootSessionId: root, agentId: ref.id,
+        agentType: agentType ?? ref.history?.agent ?? ref.displayName ?? DEFAULT_SUBAGENT_TYPE,
+        parentAgentId: parentId },
+      parentSessionId,
+      cwd: session.sessionManager.getCwd?.() ?? process.cwd(),
+      active: false,
+      tail: Promise.resolve() as Promise<unknown>,
+      unsubscribe: () => {},
+    };
+    observedChildren.set(ref.id, child);
+    child.unsubscribe = subscribe.call(session, event => observeChildEvent(child, event));
+    if (ref.status === "running") startChildRun(child);
+    return true;
+  }
+
+  function syncAdvisors(ownerId: string, owner: OmpRegistrySession) {
+    const overview = owner.getAdvisorStatusOverview?.();
+    if (!overview) return;
+    const present = new Set<string>();
+    for (const advisor of overview.advisors) {
+      const key = `${ownerId}/${advisor.name}`;
+      const reviewing = advisor.status === "running" && !advisor.isPaused && advisor.backlog > 0;
+      const existing = observedAdvisors.get(key);
+      present.add(key);
+      if (!reviewing) {
+        if (existing) finishChildRun(existing);
+        continue;
+      }
+      if (existing) {
+        startChildRun(existing);
+        continue;
+      }
+      const stats = owner.getAdvisorStats?.().advisors?.find(entry => entry.name === advisor.name);
+      if (!stats?.sessionId || !activeRootSessionId) continue;
+      const parentSessionId = owner.sessionManager.getSessionId();
+      const sessionId = stats.sessionId;
+      const child: ObservedOmpChild = {
+        ref: { id: key, kind: "advisor", parentId: ownerId, session: null },
+        session: { sessionManager: { getSessionId: () => sessionId }, model: stats.model },
+        identity: { kind: "subagent", sessionId, rootSessionId: activeRootSessionId,
+          agentId: key, agentType: `advisor: ${advisor.name}`, parentAgentId: ownerId },
+        parentSessionId, cwd: owner.sessionManager.getCwd?.() ?? process.cwd(),
+        active: false, tail: Promise.resolve(), unsubscribe: () => {},
+      };
+      observedAdvisors.set(key, child);
+      startChildRun(child);
+    }
+    for (const [key, child] of observedAdvisors) {
+      if (child.ref.parentId !== ownerId || present.has(key)) continue;
+      finishChildRun(child);
+      enqueueChild(child, { hook_event_name: "SessionEnd" });
+      observedAdvisors.delete(key);
+    }
+  }
+
+  function startChildObserver(agentId: string) {
+    if (!agentRegistry || observerRootId === agentId) return;
+    void stopChildObserver();
+    observerRootId = agentId;
+    ompChildObservers().set(agentId, {
+      attach: attachObservedChild,
+      finish(id) {
+        const child = observedChildren.get(id);
+        if (child && child.session.isStreaming !== true) finishChildRun(child);
+      },
+    });
+    observerSubscriptions.push(agentRegistry.onChange?.(event => {
+      if (event.type === "removed" || event.ref.status === "parked" || event.ref.status === "aborted") {
+        removeObservedChild(event.ref.id);
+      } else {
+        attachObservedChild(event.ref);
+      }
+    }) ?? (() => {}));
+    // Each parent extension forwards its own scoped task bus below; nested
+    // children do not publish to the root extension's session bus.
+    for (const ref of agentRegistry.list?.() ?? []) attachObservedChild(ref);
+    const root = agentRegistry.get(agentId)?.session;
+    if (root?.subscribe) {
+      observerSubscriptions.push(root.subscribe(event => {
+        if (["agent_start", "turn_end", "agent_end", "advisor_cost_changed", "advisor_yielded", "config_warnings_changed"].includes(String(event.type))) {
+          syncAdvisors(agentId, root);
+        }
+      }));
+      syncAdvisors(agentId, root);
+    }
+  }
+
+  async function stopChildObserver() {
+    for (const unsubscribe of observerSubscriptions.splice(0)) unsubscribe();
+    if (observerRootId) ompChildObservers().delete(observerRootId);
+    observerRootId = undefined;
+    const draining = [...observedChildren.values(), ...observedAdvisors.values()];
+    for (const id of observedChildren.keys()) removeObservedChild(id);
+    for (const child of observedAdvisors.values()) {
+      finishChildRun(child);
+      enqueueChild(child, { hook_event_name: "SessionEnd" });
+    }
+    observedAdvisors.clear();
+    await Promise.all(draining.map(child => child.tail));
+  }
+
+  /**
+   * Builds the complete event payload for CodeIsland.
+   *
+   * For confirmed subagents, stamps `_parent_session_id` and `agent_type` so
+   * HookServer's SubsessionRouter routes via DeclaredSubsession. The child's
+   * card id (derived from `session_id`) becomes the `agent_id` subagent row
+   * once the router folds the payload. Root events carry none of these fields.
+   */
+  function buildEvent(
+    identity: OmpSessionIdentity,
+    cwd: string,
     extra: Record<string, unknown>,
   ): Record<string, unknown> {
-    return base(sessionId, ctx.cwd, { ...subagentTag(ctx, sessionId), ...extra }, tty);
+    const rawId = identity.kind !== "unresolved" ? identity.sessionId : "";
+    const payload = base(rawId, cwd, extra, tty);
+    if (identity.kind === "subagent") {
+      // Preserve the immediate parent if it leaves the registry before the child.
+      const parentSid = agentRegistry?.get(identity.parentAgentId)?.session?.sessionManager.getSessionId()
+        ?? ompAgentCards().get(identity.parentAgentId)
+        ?? subagentParentSessionIds.get(identity.agentId)
+        ?? identity.rootSessionId;
+      payload._parent_session_id = `pi-${parentSid}`;
+      payload.agent_type = identity.agentType;
+      payload.session_title = `Subagent \u00B7 ${identity.agentId}`;
+    }
+    return payload;
   }
 
-  async function ensureSessionStarted(ctx: ExtensionContext, sessionId: string): Promise<void> {
-    const sid = `pi-${sessionId}`;
-    if (startedSessions.has(sid)) return;
+  /**
+   * Resolves session identity using the process-wide ompAgentCards map when
+   * no AgentRegistry is available (e.g. in tests or older OMP versions).
+   * Registers the current session in the cards map so peers can look it up.
+   */
+  function resolveViaCards(
+    sessionManager: OmpSessionManager,
+    agent: OmpAgentContext,
+  ): OmpSessionIdentity {
+    const sessionId = sessionManager.getSessionId();
+    // Register so that child sessions can resolve this session as their parent.
+    ompAgentCards().set(agent.id, sessionId);
+    if (agent.kind === "main") return { kind: "root", sessionId };
+    const parentId = agent.parentId;
+    if (!parentId) return { kind: "unresolved" };
+    const parentSid = ompAgentCards().get(parentId);
+    if (!parentSid) return { kind: "unresolved" };
+    // A self-referential advisor works within the same session. Treat it as root.
+    if (parentSid === sessionId) return { kind: "root", sessionId };
+    return {
+      kind: "subagent",
+      sessionId,
+      rootSessionId: parentSid,
+      agentId: agent.id,
+      agentType: agent.name,
+      parentAgentId: parentId,
+    };
+  }
 
-    const sessionName = pi.getSessionName();
-    await sendToSocket(
-      payload(ctx, sessionId, {
-        hook_event_name: "SessionStart",
-        ...(sessionName ? { session_title: sessionName } : {}),
-      }),
-    );
+  function resolveIdentityFromCtx(ctx: { sessionManager: { getSessionId(): string }; agent?: OmpAgentContext }): OmpSessionIdentity {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const agent = ctx.agent;
+    if (!agent) {
+      // Older OMP versions do not report ctx.agent. Treat the session as root.
+      return { kind: "root", sessionId };
+    }
+    // Advisor tools use the primary runner, not a child session.
+    // Named advisor roster state is observed separately by the parent.
+    if (agent.id === "advisor" && agent.name === "advisor") return { kind: "unresolved" };
+    // Always register in the shared cards map so sibling sessions can find us.
+    ompAgentCards().set(agent.id, sessionId);
+    const cached = identityCache.get(sessionId);
+    if (cached) return cached;
+    const resolved = agentRegistry !== null
+      ? resolveOmpIdentity(ctx.sessionManager, agentRegistry, agent)
+      : resolveViaCards(ctx.sessionManager, agent);
+    if (resolved.kind === "subagent") {
+      identityCache.set(sessionId, resolved);
+    }
+    return resolved;
+  }
+
+  /**
+   * Resolves identity and ensures the session start event has been emitted.
+   * Returns `null` when identity is unresolved (caller should return early).
+   */
+  async function resolveAndEnsureStart(
+    ctx: { sessionManager: { getSessionId(): string }; agent?: OmpAgentContext; cwd: string },
+    blocking = false,
+  ): Promise<{ identity: OmpSessionIdentity & { kind: "root" | "subagent" }; sid: string } | null> {
+    const identity = resolveIdentityFromCtx(ctx);
+    if (identity.kind === "unresolved") return null;
+    if (identity.kind === "root") {
+      await ensureSessionStarted(identity, ctx.cwd);
+      if (ctx.agent) startChildObserver(ctx.agent.id);
+    } else {
+      const ref = agentRegistry?.get(identity.agentId);
+      let observer: OmpChildObserver | undefined;
+      if (ref) {
+        for (const owner of ompChildObservers().values()) {
+          if (owner.attach(ref, identity.agentType)) { observer = owner; break; }
+        }
+      }
+      if (observer) {
+        if (!blocking) return null;
+      } else {
+        await ensureSessionStarted(identity, ctx.cwd);
+      }
+    }
+    const sid = `pi-${identity.sessionId}`;
+    return { identity, sid };
+  }
+
+  async function ensureSessionStarted(
+    identity: OmpSessionIdentity,
+    cwd: string,
+  ): Promise<void> {
+    if (identity.kind === "unresolved") return;
+    const rawId = identity.sessionId;
+    const sid = `pi-${rawId}`;
+
+    if (identity.kind === "root" && activeRootSessionId !== null && activeRootSessionId !== rawId) {
+      await stopChildObserver();
+      const previousIdentity: OmpSessionIdentity = {
+        kind: "root",
+        sessionId: activeRootSessionId,
+      };
+      await sendFn(buildEvent(previousIdentity, cwd, { hook_event_name: "SessionEnd" }));
+      startedSessions.delete(`pi-${activeRootSessionId}`);
+      identityCache.delete(activeRootSessionId);
+      activeRootSessionId = null;
+    }
+
+    if (startedSessions.has(sid)) {
+      if (identity.kind === "root") activeRootSessionId = rawId;
+      return;
+    }
+
+    if (identity.kind === "subagent") {
+      // Keep the immediate parent if it leaves the registry before teardown.
+      const parentSid = agentRegistry?.get(identity.parentAgentId)?.session?.sessionManager.getSessionId()
+        ?? ompAgentCards().get(identity.parentAgentId);
+      if (parentSid) subagentParentSessionIds.set(identity.agentId, parentSid);
+      // Record for registry-driven teardown. A relaunched id clears its prior
+      // stop tombstone so it can be torn down again.
+      subagentByAgentId.set(identity.agentId, identity);
+      subagentCwd.set(identity.agentId, cwd);
+      stoppedAgentIds.delete(identity.agentId);
+      await sendFn(
+        buildEvent(identity, cwd, { hook_event_name: "SubagentStart" }),
+      );
+    } else {
+      const sessionName = pi.getSessionName();
+      await sendFn(
+        buildEvent(identity, cwd, {
+          hook_event_name: "SessionStart",
+          ...(sessionName ? { session_title: sessionName } : {}),
+        }),
+      );
+      activeRootSessionId = rawId;
+    }
     startedSessions.add(sid);
   }
 
+  /**
+   * Emits SubagentStop for a subagent the registry reports as settled
+   * (parked / aborted / removed). This is the authoritative teardown: it fires
+   * even when the per-child `agent_end` -> Stop was never delivered (deferred,
+   * parked, or hard-killed task children), which otherwise leaves the parent
+   * card pinned on the "Agent" projection. Idempotent and safe to race with the
+   * `agent_end` Stop path: CodeIsland tombstones the agent id on first teardown.
+   */
+  async function emitSubagentStop(agentId: string): Promise<void> {
+    const identity = subagentByAgentId.get(agentId);
+    if (!identity || stoppedAgentIds.has(agentId)) return;
+    stoppedAgentIds.add(agentId);
+    const cwd = subagentCwd.get(agentId) ?? process.cwd();
+    const stopEvent = buildEvent(identity, cwd, { hook_event_name: "SubagentStop" });
+    const endEvent = buildEvent(identity, cwd, { hook_event_name: "SessionEnd" });
+    await sendFn(stopEvent);
+    await sendFn(endEvent);
+    subagentByAgentId.delete(agentId);
+    subagentCwd.delete(agentId);
+    subagentParentSessionIds.delete(agentId);
+    identityCache.delete(identity.sessionId);
+    startedSessions.delete(`pi-${identity.sessionId}`);
+  }
+
+  // A finished task child stays registered as `idle` (revivable) and is only
+  // torn down when its session is disposed (`parked`), hard-killed (`aborted`),
+  // or explicitly released (`removed`). `idle` is deliberately NOT a settle
+  // signal: a between-turns live subagent must keep its card. This mirrors the
+  // Agent Hub roster exactly, so the island and the roster can never disagree.
+  const unsubscribeLegacyRegistry = agentRegistry?.onChange?.((event) => {
+    const ref = event.ref;
+    if (ref.kind !== "sub") return;
+    const settled = event.type === "removed"
+      || (event.type === "status_changed"
+        && (ref.status === "parked" || ref.status === "aborted"));
+    if (settled) void emitSubagentStop(ref.id);
+  });
+
+  const unsubscribeChildLifecycle = pi.events?.on("task:subagent:lifecycle", data => {
+    if (!data || typeof data !== "object" || !agentRegistry) return;
+    const { id, agent, status } = data as Record<string, unknown>;
+    if (typeof id !== "string") return;
+    if (status === "started") {
+      const ref = agentRegistry.get(id);
+      if (!ref) return;
+      for (const observer of ompChildObservers().values()) {
+        if (observer.attach(ref, typeof agent === "string" ? agent : undefined)) break;
+      }
+    } else if (status === "completed" || status === "failed" || status === "aborted") {
+      for (const observer of ompChildObservers().values()) observer.finish(id);
+    }
+  });
 
   // ── Shadow "ask" tool (#244 v3: native rendering + parallel answering) ─────
   //
@@ -620,6 +1249,7 @@ export default function codeislandExtension(pi: ExtensionAPI) {
     const session: ToolSession = {
       cwd: ctx?.cwd ?? process.cwd(),
       hasUI: ctx?.hasUI ?? true,
+      advertiseHeadlessAsk: ctx?.agent?.kind === "sub",
       getSessionFile: () => ctx?.sessionManager.getSessionFile() ?? null,
       getSessionSpawns: () => null,
       settings: pi.pi.settings,
@@ -796,7 +1426,7 @@ export default function codeislandExtension(pi: ExtensionAPI) {
   const reservedAskOptionLabels: Record<string, true> = {
     "Other (type your own)": true,
     "Chat about this": true,
-    "Next →": true,
+    "Next \u2192": true,
   };
 
   // Keep the v3 input additions for OMP 16.3.x, whose native Ask schema does
@@ -827,15 +1457,11 @@ export default function codeislandExtension(pi: ExtensionAPI) {
   // info first, only ask on major tradeoffs, never hand-write "Other", etc.).
   const nativeAskMetadata = createNativeAskTool();
 
-  // OMP 18.2.x moved the tool renderers into @oh-my-pi/pi-tui and no longer
-  // exports this one. It only affects how the shadow Ask tool is drawn in the
-  // terminal, so its absence must not stop the extension from loading.
-  const { askToolRenderer } = pi.pi as typeof pi.pi & {
-    askToolRenderer?: Pick<
-      ToolDefinition<typeof askParameters, CompatibleAskToolDetails>,
-      "renderCall" | "renderResult"
-    > & { mergeCallAndResult: boolean };
-  };
+  const askRendererFields = askToolRenderer ? {
+    mergeCallAndResult: askToolRenderer.mergeCallAndResult,
+    renderCall: askToolRenderer.renderCall,
+    renderResult: askToolRenderer.renderResult,
+  } : {};
 
   const askToolDefinition: ToolDefinition<
     typeof askParameters,
@@ -853,23 +1479,30 @@ export default function codeislandExtension(pi: ExtensionAPI) {
     strict: true,
     approval: "read",
     concurrency: "exclusive",
-    ...(askToolRenderer
-      ? {
-          mergeCallAndResult: askToolRenderer.mergeCallAndResult,
-          renderCall: askToolRenderer.renderCall,
-          renderResult: askToolRenderer.renderResult,
-        }
-      : {}),
+    ...askRendererFields,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
       const sid = `pi-${sessionId}`;
       const questions = params.questions;
 
       if (!ctx.hasUI) {
-        ctx.abort();
-        throw new ToolAbortError("Ask tool requires interactive mode");
+        return createNativeAskTool(ctx).execute(toolCallId, params, signal, onUpdate, createNativeAskContext(ctx, () => ctx.abort()));
       }
 
+      const rawIdentity = resolveIdentityFromCtx(ctx);
+      if (rawIdentity.kind === "subagent") await resolveAndEnsureStart(ctx, true);
+
+      // Unresolved lineage means the registry has not attached the full parent chain yet.
+      // Emit nothing to CodeIsland; run native Ask directly so the TUI
+      // dialog still works while before_agent_start waits for resolution.
+      if (rawIdentity.kind === "unresolved") {
+        const nativeAsk = createNativeAskTool(ctx);
+        const nativeContext = createNativeAskContext(ctx, () => undefined);
+        const result = await nativeAsk.execute(toolCallId, params, signal, onUpdate, nativeContext);
+        return result;
+      }
+
+      const identity = rawIdentity;
       const islandQuestions = mapAskQuestionsToCodeIsland(questions);
       const answerKeys = computeAnswerKeys(questions);
 
@@ -877,7 +1510,7 @@ export default function codeislandExtension(pi: ExtensionAPI) {
       const race = createAskRaceSettlement<GateOutcome>();
 
       const islandBridge = sendAndWaitResponseCancellable(
-        payload(ctx, sessionId, {
+        buildEvent(identity, ctx.cwd, {
           hook_event_name: "PermissionRequest",
           tool_name: "AskUserQuestion",
           tool_input: { questions: islandQuestions },
@@ -989,37 +1622,99 @@ export default function codeislandExtension(pi: ExtensionAPI) {
   // ── Session lifecycle ──────────────────────────────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    registerAgentCard(ctx, sessionId);
-    await ensureSessionStarted(ctx, sessionId);
+    // resolveAndEnsureStart resolves via ctx.agent (falling back to the
+    // registry), caches confirmed subagents, and emits the start event.
+    await resolveAndEnsureStart(ctx);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
-    await sendToSocket(
-      payload(ctx, sessionId, { hook_event_name: "SessionEnd" }),
+    const isChild = identityCache.has(sessionId);
+    // Always clean up this session's entry in the shared cards map, guarding
+    // against a newer session that has already claimed the same registry id.
+    const agentCtx = (ctx as unknown as { agent?: OmpAgentContext }).agent;
+    const agentId = agentCtx?.id;
+    unsubscribeChildLifecycle?.();
+    unsubscribeLegacyRegistry?.();
+    if (agentId && ompAgentCards().get(agentId) === sessionId) {
+      ompAgentCards().delete(agentId);
+    }
+    if (isChild) {
+      // When no AgentRegistry is available, emit SubagentStop here since the
+      // registry's onChange (which normally drives teardown) never fires.
+      // emitSubagentStop is idempotent, so this is safe if onChange fires later.
+      if (agentRegistry === null && agentId) await emitSubagentStop(agentId);
+      identityCache.delete(sessionId);
+      startedSessions.delete(`pi-${sessionId}`);
+      continuedReplies.delete(`pi-${sessionId}`);
+      return;
+    }
+
+    await stopChildObserver();
+    const rootSessionId = activeRootSessionId ?? sessionId;
+    const identity: OmpSessionIdentity = { kind: "root", sessionId: rootSessionId };
+    await sendFn(
+      buildEvent(identity, ctx.cwd, { hook_event_name: "SessionEnd" }),
     );
-    startedSessions.delete(`pi-${sessionId}`);
-    parentCards.delete(`pi-${sessionId}`);
-    continuedReplies.delete(`pi-${sessionId}`);
-    unregisterAgentCard(ctx, sessionId);
+    startedSessions.delete(`pi-${rootSessionId}`);
+    identityCache.delete(rootSessionId);
+    continuedReplies.delete(`pi-${rootSessionId}`);
+    activeRootSessionId = null;
+  });
+
+  pi.on("session_switch", async (_event, ctx) => {
+    await resolveAndEnsureStart(ctx);
+  });
+
+  pi.on("input", async (event, ctx) => {
+    const text = (event as Record<string, unknown>).text?.toString().trim() ?? "";
+    const sessionId = ctx.sessionManager.getSessionId();
+    // Only act when CodeIsland already knows the session. Emitting SessionStart
+    // for an unseen session would create a phantom card.
+    if (!startedSessions.has(`pi-${sessionId}`)) return;
+    const identity: OmpSessionIdentity = { kind: "root", sessionId };
+
+    if (text === "/clear") {
+      // Retain the card by re-emitting SessionStart for the same root identity.
+      // This clears the card's stale content without removing it from the UI.
+      // startedSessions and identityCache are intentionally left intact so
+      // the next lifecycle event sees the session as already started.
+      const sessionName = pi.getSessionName();
+      await sendFn(
+        buildEvent(identity, ctx.cwd, {
+          hook_event_name: "SessionStart",
+          ...(sessionName ? { session_title: sessionName } : {}),
+        }),
+      );
+      return;
+    }
+
+    if (text.startsWith("/rename ")) {
+      // Parse the new name from the command text. pi.getSessionName() still
+      // holds the old name until omp applies /rename after this event resolves.
+      const newName = text.slice("/rename ".length).trim();
+      if (!newName) return;
+      await sendFn(
+        buildEvent(identity, ctx.cwd, {
+          hook_event_name: "SessionStart",
+          session_title: newName,
+        }),
+      );
+    }
   });
 
   // ── Agent lifecycle ────────────────────────────────────────────────────────
 
   pi.on("before_agent_start", async (event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sid = `pi-${sessionId}`;
-    // Again here: an extension loaded mid-session missed session_start, and
-    // subagents are only spawned during a turn.
-    registerAgentCard(ctx, sessionId);
-    await ensureSessionStarted(ctx, sessionId);
+    const resolved = await resolveAndEnsureStart(ctx);
+    if (!resolved) return;
+    const { identity, sid } = resolved;
 
     if (pendingPermissionSessions.has(sid)) return;
 
     const prompt = event.prompt ?? "";
-    await sendToSocket(
-      payload(ctx, sessionId, {
+    await sendFn(
+      buildEvent(identity, ctx.cwd, {
         hook_event_name: "UserPromptSubmit",
         prompt,
       }),
@@ -1027,45 +1722,33 @@ export default function codeislandExtension(pi: ExtensionAPI) {
   });
 
   pi.on("agent_end", async (event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sid = `pi-${sessionId}`;
-    const reply = extractLastAssistantText(event.messages) || continuedReplies.get(sid) || "";
+    const resolvedEarly = await resolveAndEnsureStart(ctx);
+    const sid = resolvedEarly?.sid;
+    const reply = extractLastAssistantText(event.messages);
 
     // OMP goes on with this turn (OMP's own Warp bridge reads the flag the
     // same way): its Stop, and the chime, wait for the run that ends it. An
     // OMP before 17.0.2 sends no flag, and every run ends a turn as before.
-    if (event.willContinue === true) {
-      if (reply) continuedReplies.set(sid, reply);
+    if ((event as Record<string, unknown>).willContinue === true) {
+      if (sid && reply) continuedReplies.set(sid, reply);
       return;
     }
-    continuedReplies.delete(sid);
+    const accumulatedReply = sid ? (reply || continuedReplies.get(sid) || "") : reply;
+    if (sid) continuedReplies.delete(sid);
 
-    await ensureSessionStarted(ctx, sessionId);
+    if (!resolvedEarly) return;
+    const { identity } = resolvedEarly;
 
-    if (pendingPermissionSessions.has(sid)) return;
+    if (pendingPermissionSessions.has(resolvedEarly.sid)) return;
 
-    const sessionName = pi.getSessionName();
+    const sessionName = identity.kind === "root" ? pi.getSessionName() : undefined;
     const interrupted = interruptedByUser(event.messages);
     const failure = interrupted ? undefined : turnFailure(event.messages);
 
-    if (failure !== undefined) {
-      // A turn that died is sent as Claude Code's StopFailure: CodeIsland
-      // rings the error sound and marks the card, not "done" (#404). Its
-      // text is what went wrong, not an earlier reply of the turn.
-      await sendToSocket(
-        payload(ctx, sessionId, {
-          hook_event_name: "StopFailure",
-          last_assistant_message: failure || undefined,
-          ...(sessionName ? { session_title: sessionName } : {}),
-        }),
-      );
-      return;
-    }
-
-    await sendToSocket(
-      payload(ctx, sessionId, {
-        hook_event_name: "Stop",
-        last_assistant_message: reply || undefined,
+    await sendFn(
+      buildEvent(identity, ctx.cwd, {
+        hook_event_name: failure !== undefined ? "StopFailure" : "Stop",
+        last_assistant_message: (failure !== undefined ? failure : accumulatedReply) || undefined,
         ...(interrupted ? { stop_reason: "interrupted" } : {}),
         ...(sessionName ? { session_title: sessionName } : {}),
       }),
@@ -1075,21 +1758,10 @@ export default function codeislandExtension(pi: ExtensionAPI) {
   // ── Tool calls ─────────────────────────────────────────────────────────────
 
   pi.on("tool_call", async (event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sid = `pi-${sessionId}`;
-    await ensureSessionStarted(ctx, sessionId);
+    const resolved = await resolveAndEnsureStart(ctx, true);
+    if (!resolved) return;
+    const { identity, sid } = resolved;
     const toolName = displayToolName(event.toolName);
-
-    // Build a tool_input object appropriate for the tool type.
-    const toolInput: Record<string, unknown> = { ...event.input };
-    if (event.toolName === "bash") {
-      const command = event.input.command as string | undefined;
-      if (command) toolInput.patterns = [command];
-    }
-    if (event.toolName === "edit" || event.toolName === "write") {
-      const path = event.input.path as string | undefined;
-      if (path) toolInput.file_path = path;
-    }
 
     // Dangerous bash → send blocking PermissionRequest via bridge.
     if (
@@ -1097,9 +1769,14 @@ export default function codeislandExtension(pi: ExtensionAPI) {
       typeof event.input.command === "string" &&
       isDangerous(event.input.command)
     ) {
+      // Build a tool_input object for the PermissionRequest payload.
+      const toolInput: Record<string, unknown> = { ...event.input };
+      const command = event.input.command as string | undefined;
+      if (command) toolInput.patterns = [command];
+
       pendingPermissionSessions.add(sid);
 
-      const request = payload(ctx, sessionId, {
+      const request = buildEvent(identity, ctx.cwd, {
         hook_event_name: "PermissionRequest",
         tool_name: toolName,
         tool_input: toolInput,
@@ -1124,47 +1801,104 @@ export default function codeislandExtension(pi: ExtensionAPI) {
       // Approved — fall through to normal PreToolUse event below.
     }
 
-    // Non-blocking PreToolUse for all other tool calls.
-    if (!pendingPermissionSessions.has(sid)) {
-      await sendToSocket(
-        payload(ctx, sessionId, {
-          hook_event_name: "PreToolUse",
-          tool_name: toolName,
-          tool_input: toolInput,
-        }),
-      );
-    }
-
+    // The non-blocking PreToolUse is emitted from `tool_execution_start` instead
+    // (see below). That event carries the tool's `intent`, the short status
+    // text omp shows while working. The schema-validated `tool_call` input
+    // has already had it stripped. Emitting it here as
+    // well would blank the intent.
     return undefined;
   });
 
-  pi.on("tool_result", async (_event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sid = `pi-${sessionId}`;
-    await ensureSessionStarted(ctx, sessionId);
+  // Fires after `tool_call`, just before the tool executes. Unlike `tool_call`,
+  // this event exposes `intent` (the model's per-call `i` summary), so it is the
+  // source of the live status text CodeIsland shows while the agent works.
+  pi.on("tool_execution_start", async (event, ctx) => {
+    const resolved = await resolveAndEnsureStart(ctx);
+    if (!resolved) return;
+    const { identity, sid } = resolved;
+
+    // A blocking permission request is in flight. The PermissionRequest
+    // already conveys the tool, so skip the status update.
+    if (pendingPermissionSessions.has(sid)) return;
+
+    const toolName = displayToolName(event.toolName);
+    const args = (event.args ?? {}) as Record<string, unknown>;
+    const toolInput: Record<string, unknown> = { ...args };
+    if (event.toolName === "bash") {
+      const command = args.command as string | undefined;
+      if (command) toolInput.patterns = [command];
+    }
+    if (event.toolName === "edit" || event.toolName === "write") {
+      const path = args.path as string | undefined;
+      if (path) toolInput.file_path = path;
+    }
+
+    await sendFn(
+      buildEvent(identity, ctx.cwd, {
+        hook_event_name: "PreToolUse",
+        tool_name: toolName,
+        tool_input: toolInput,
+        ...(event.intent ? { intent: event.intent } : {}),
+      }),
+    );
+  });
+
+  pi.on("tool_result", async (event, ctx) => {
+    const resolved = await resolveAndEnsureStart(ctx);
+    if (!resolved) return;
+    const { sid } = resolved;
 
     if (pendingPermissionSessions.has(sid)) return;
 
-    await sendToSocket(
-      payload(ctx, sessionId, { hook_event_name: "PostToolUse" }),
+    await sendFn(
+      buildEvent(resolved.identity, ctx.cwd, { hook_event_name: "PostToolUse" }),
     );
+
+    // The `todo` tool's result carries the whole post-op checklist in
+    // `details.phases`. Forward it as a TodoWrite-shaped PostToolUse so
+    // CodeIsland's task-progress bar can read it (its TodoWrite path reads the
+    // list from `tool_input`). PostToolUse, not PreToolUse: the tool has already
+    // finished, so this must not leave a phantom "running" tool on the card.
+    //
+    // Root-scoped only: a subagent's todo list belongs to that subagent's work
+    // context, not the parent's canonical checklist. HookServer merges subagent
+    // PostToolUse events onto the parent card for display, which would overwrite
+    // the root session's task-progress bar with child items.
+    if (event.toolName === "todo" && resolved.identity.kind === "root") {
+      const detailsObj = event.details;
+      if (detailsObj && typeof detailsObj === "object" && "phases" in detailsObj) {
+        const phases = (detailsObj as Record<"phases", unknown>).phases;
+        const snapshot = ompTodoSnapshot(
+          Array.isArray(phases) ? (phases as OmpTodoPhase[]) : undefined,
+        );
+        if (snapshot) {
+          await sendFn(
+            buildEvent(resolved.identity, ctx.cwd, {
+              hook_event_name: "PostToolUse",
+              tool_name: "TodoWrite",
+              tool_input: snapshot,
+            }),
+          );
+        }
+      }
+    }
   });
 
   // ── Compaction ─────────────────────────────────────────────────────────────
 
   pi.on("session_before_compact", async (_event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    await ensureSessionStarted(ctx, sessionId);
-    await sendToSocket(
-      payload(ctx, sessionId, { hook_event_name: "PreCompact" }),
+    const resolved = await resolveAndEnsureStart(ctx);
+    if (!resolved) return;
+    await sendFn(
+      buildEvent(resolved.identity, ctx.cwd, { hook_event_name: "PreCompact" }),
     );
   });
 
   pi.on("session_compact", async (_event, ctx) => {
-    const sessionId = ctx.sessionManager.getSessionId();
-    await ensureSessionStarted(ctx, sessionId);
-    await sendToSocket(
-      payload(ctx, sessionId, { hook_event_name: "PostCompact" }),
+    const resolved = await resolveAndEnsureStart(ctx);
+    if (!resolved) return;
+    await sendFn(
+      buildEvent(resolved.identity, ctx.cwd, { hook_event_name: "PostCompact" }),
     );
   });
 }

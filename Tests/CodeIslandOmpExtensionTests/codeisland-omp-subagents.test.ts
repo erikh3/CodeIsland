@@ -77,7 +77,7 @@ type Agent = Record<string, unknown> | undefined;
  * One OMP session with this extension bound to it, as OMP rebinds it to the
  * main session and to every subagent session in the same process.
  */
-function session(sessionId: string, agent: Agent) {
+function session(sessionId: string, agent: Agent, sendFn?: (payload: object) => Promise<boolean>) {
   const handlers = new Map<string, Handler>();
   codeislandExtension({
     zod: {
@@ -93,7 +93,7 @@ function session(sessionId: string, agent: Agent) {
     on: (name: string, handler: Handler) => {
       handlers.set(name, handler);
     },
-  } as never);
+  } as never, sendFn);
   const ctx = (as: Agent = agent) => ({
     cwd: "/repo",
     hasUI: false,
@@ -135,18 +135,19 @@ describe("OMP subagent sessions (#378)", () => {
     await parent("session_start");
     await child("session_start");
     await child("before_agent_start", { prompt: "Find the config loader" });
-    await child("tool_call", { toolName: "read", toolCallId: "c1", input: { path: "a.ts" } });
+    await child("tool_execution_start", { toolName: "read", toolCallId: "c1", args: { path: "a.ts" } });
     await child("tool_result", { toolName: "read", toolCallId: "c1" });
     await child("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "found" }] }] });
     await child("session_shutdown");
 
-    const payloads = await payloadsFor("pi-sub-1", 6);
+    const payloads = await payloadsFor("pi-sub-1", 7);
     expect(payloads.map((p) => p.hook_event_name)).toEqual([
-      "SessionStart",
+      "SubagentStart",
       "UserPromptSubmit",
       "PreToolUse",
       "PostToolUse",
       "Stop",
+      "SubagentStop",
       "SessionEnd",
     ]);
     for (const payload of payloads) {
@@ -170,7 +171,7 @@ describe("OMP subagent sessions (#378)", () => {
     expect(tagOf(start)).toEqual({ parent: "pi-sub-2", type: "explore" });
   });
 
-  test("stays untagged until its parent is known, then keeps that parent", async () => {
+  test("waits until its parent is known, then keeps that parent", async () => {
     const parent = session("main-3", main());
     const child = session("sub-3", sub("1-Explore", "Main"));
 
@@ -178,30 +179,33 @@ describe("OMP subagent sessions (#378)", () => {
     await child("session_start");
     // Its next turn registers it; subagents are only spawned during a turn.
     await parent("before_agent_start", { prompt: "go" });
-    await child("tool_call", { toolName: "read", toolCallId: "c2", input: { path: "b.ts" } });
+    await child("tool_execution_start", { toolName: "read", toolCallId: "c2", args: { path: "b.ts" } });
     // The parent ending does not unlink a child that already found it.
     await parent("session_shutdown");
     await child("agent_end", { messages: [] });
 
     const payloads = await payloadsFor("pi-sub-3", 3);
-    expect(payloads.map((p) => p.hook_event_name)).toEqual(["SessionStart", "PreToolUse", "Stop"]);
-    expect("_parent_session_id" in payloads[0]).toBe(false);
-    expect(tagOf(payloads[1])).toEqual({ parent: "pi-main-3", type: "explore" });
-    expect(tagOf(payloads[2])).toEqual({ parent: "pi-main-3", type: "explore" });
+    expect(payloads.map((p) => p.hook_event_name)).toEqual(["SubagentStart", "PreToolUse", "Stop"]);
+    for (const payload of payloads) {
+      expect(tagOf(payload)).toEqual({ parent: "pi-main-3", type: "explore" });
+    }
   });
 
-  test("an advisor's tool calls stay the session's own", async () => {
-    const parent = session("main-4", main());
+  test("an advisor's own tool events do not create a child", async () => {
+    const payloads: Record<string, unknown>[] = [];
+    const parent = session("main-4", main(), async (payload) => {
+      payloads.push(payload as Record<string, unknown>);
+      return true;
+    });
     await parent("session_start");
     // OMP reports an advisor working for this session as a subagent of it.
     await parent(
-      "tool_call",
-      { toolName: "grep", toolCallId: "c3", input: { pattern: "TODO" } },
+      "tool_execution_start",
+      { toolName: "grep", toolCallId: "c3", args: { pattern: "TODO" } },
       { kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId: "Main" },
     );
 
-    const payloads = await payloadsFor("pi-main-4", 2);
-    expect(payloads.map((p) => p.hook_event_name)).toEqual(["SessionStart", "PreToolUse"]);
+    expect(payloads.map((payload) => payload.hook_event_name)).toEqual(["SessionStart"]);
     for (const payload of payloads) {
       expect("_parent_session_id" in payload).toBe(false);
     }

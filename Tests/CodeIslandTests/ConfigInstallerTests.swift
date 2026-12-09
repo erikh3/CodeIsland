@@ -1789,7 +1789,7 @@ hooks:
         try fm.createDirectory(at: ompExtensionDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        for version in ["v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11"] {
+        for version in (1...24).map({ "v\($0)" }) {
             try """
             // CodeIsland pi extension
             // version: \(version)
@@ -1813,7 +1813,7 @@ hooks:
             )
 
             let rewritten = try String(contentsOf: ompExtensionPath)
-            XCTAssertTrue(rewritten.contains("// version: v12"))
+            XCTAssertTrue(rewritten.contains("// version: v25"))
             XCTAssertTrue(
                 ConfigInstaller.isOmpExtensionInstalled(
                     ompExtensionPath: ompExtensionPath.path,
@@ -1841,7 +1841,7 @@ hooks:
 
         let contents = try String(contentsOf: ompExtensionPath)
         XCTAssertTrue(contents.contains("CodeIsland pi extension"))
-        XCTAssertTrue(contents.contains("// version: v12"))
+        XCTAssertTrue(contents.contains("// version: v25"))
         XCTAssertTrue(contents.contains("@oh-my-pi/pi-coding-agent"))
         XCTAssertFalse(contents.contains("@earendil-works/pi-coding-agent"))
         // OMP subagents name their parent's card (#378).
