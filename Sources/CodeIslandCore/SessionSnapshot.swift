@@ -117,6 +117,13 @@ public struct SessionSnapshot: Equatable, Sendable {
     /// leaves the running tool up (``finishesAnotherToolUse(_:)``).
     public var currentToolUseId: String?
     public var toolDescription: String?
+    /// The most recent tool's human-readable intent (the omp `i`/`intent`
+    /// argument). Unlike ``toolDescription``, this is NOT cleared on
+    /// `PostToolUse`, `Stop`, or `UserPromptSubmit`. it persists until the
+    /// next `PreToolUse` carrying an intent overwrites it. This lets the card
+    /// keep showing the last known intent through the model-generation gap
+    /// between turns instead of blanking back to bare "thinking".
+    public var lastToolIntent: String?
     public var lastActivity: Date = Date()
     public var cwd: String?
     public var model: String?
@@ -314,6 +321,11 @@ public struct SessionSnapshot: Equatable, Sendable {
     /// card is swept like a hook-only one. Persisted: a restored card is
     /// bound to the daemon again.
     public var hermesChatElsewhere = false
+    /// True when the current `waitingApproval` status was set by a Herdr subscription
+    /// event, not a `PermissionRequest` from the hook flow. Used by `AppState` to avoid
+    /// clearing a Herdr-driven blocked state on unrelated activity events.
+    /// Never written by `reduceEvent`; owned exclusively by `AppState`.
+    public var herdrBlocked: Bool = false
 
     public init(startTime: Date = Date()) {
         self.startTime = startTime
@@ -1623,6 +1635,10 @@ private func applyHookEvent(
         sessions[sessionId]?.status = .processing
         sessions[sessionId]?.currentTool = nil
         sessions[sessionId]?.toolDescription = nil
+        // `lastToolIntent` is intentionally NOT cleared here. omp keeps the last
+        // tool's intent visible through the model-generation gap at the start of
+        // a turn (it shows "Working…" beside the prior summary, never a blank).
+        // The first PreToolUse of the new turn overwrites it.
         // Separate-mode Cursor Task Stop self-tombstones; a new prompt means relaunch.
         if let source = sessions[sessionId]?.source,
            source == "cursor" || source == "cursor-cli" {
@@ -1655,6 +1671,9 @@ private func applyHookEvent(
             sessions[sessionId]?.currentTool = event.activityLabel
             sessions[sessionId]?.currentToolUseId = event.toolUseId
             sessions[sessionId]?.toolDescription = event.toolDescription
+            if let intent = event.toolIntent {
+                sessions[sessionId]?.lastToolIntent = intent
+            }
         }
     case "PostToolUse", "PostToolUseFailure":
         let success = eventName == "PostToolUse"
@@ -2717,20 +2736,24 @@ private func ensureSubagent(
     return true
 }
 
-/// Keep a child's own `model` (Codex child threads report it on their hooks)
-/// on its SubagentState. The parent's model is never used as a stand-in —
-/// `extractMetadata` is skipped for subagent events for the same reason.
+/// Keep a child's own model and reasoning effort on its SubagentState. The
+/// parent's metadata is never used as a stand-in. `extractMetadata` is
+/// skipped for subagent events for the same reason.
 private func recordSubagentModel(
     sessions: inout [String: SessionSnapshot],
     sessionId: String,
     agentId: String,
     event: HookEvent
 ) {
-    guard sessions[sessionId]?.subagents[agentId] != nil,
-          let model = (event.rawJSON["model"] as? String)?
-              .trimmingCharacters(in: .whitespacesAndNewlines),
-          !model.isEmpty else { return }
-    sessions[sessionId]?.subagents[agentId]?.model = model
+    guard sessions[sessionId]?.subagents[agentId] != nil else { return }
+    if let model = (event.rawJSON["model"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+        sessions[sessionId]?.subagents[agentId]?.model = model
+    }
+    if let effort = (event.rawJSON["reasoning_effort"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines), !effort.isEmpty {
+        sessions[sessionId]?.subagents[agentId]?.reasoningEffort = effort
+    }
 }
 
 /// Mark the row of a child session Agent Sub-Sessions folded into this card
@@ -2760,6 +2783,12 @@ private func handleSubagentEvent(
 ) -> Bool {
     switch eventName {
     case "SubagentStart", "SessionStart":
+        // A registry can replay its start notification while the child is
+        // already working. That must not reset the row's tool/status, but a
+        // start after Stop/SessionEnd is a new run and reopens its tombstone.
+        if sessions[sessionId]?.subagents[agentId] != nil {
+            return true
+        }
         let agentType = subagentType(from: event)
         sessions[sessionId]?.clearClosedSubagentId(agentId)
         sessions[sessionId]?.subagents[agentId] = SubagentState(

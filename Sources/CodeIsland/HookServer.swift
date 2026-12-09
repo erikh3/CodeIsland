@@ -36,6 +36,8 @@ class HookServer {
     /// Hook connections are accepted and read here, off the main thread; only
     /// a complete request is handed to the main actor (``HookSocketListener``).
     private let connectionQueue = DispatchQueue(label: "com.codeisland.hook-server", qos: .userInitiated)
+    /// OMP nested-process ancestry lookup; injected for testability.
+    private let parentPidLookup: (pid_t) -> pid_t?
 
     /// `origin` is the machine whose hooks reach `socketPath`: this Mac's
     /// main socket, or a remote host's own (``RemoteHookSockets``).
@@ -45,10 +47,10 @@ class HookServer {
     /// `limits` are those of `origin`'s socket unless given
     /// (``HookSocketLimits/for(_:)``).
     ///
-    /// `socketPath`, `autoApproveTools`, `heldRequestCheckInterval` and
-    /// `limits` are for tests: a socket of their own, the tools approved
-    /// without a card, not read from the settings, a shorter backstop and
-    /// smaller limits.
+    /// `socketPath`, `autoApproveTools`, `heldRequestCheckInterval`,
+    /// `limits` and `parentPidLookup` are for tests: a socket of their own,
+    /// the tools approved without a card, not read from the settings, a
+    /// shorter backstop and smaller limits, and a controlled process-tree.
     init(
         appState: AppState,
         socketPath: String = HookServer.socketPath,
@@ -58,7 +60,8 @@ class HookServer {
         },
         autoApproveTools: Set<String>? = nil,
         heldRequestCheckInterval: TimeInterval = 300,
-        limits: HookSocketLimits? = nil
+        limits: HookSocketLimits? = nil,
+        parentPidLookup: @escaping (pid_t) -> pid_t? = ProcessTable.parentPid(of:)
     ) {
         self.appState = appState
         self.socketPath = socketPath
@@ -67,6 +70,8 @@ class HookServer {
         self.pinnedAutoApproveTools = autoApproveTools
         self.heldRequestCheckInterval = heldRequestCheckInterval
         self.limits = limits ?? .for(origin)
+        self.parentPidLookup = parentPidLookup
+        appState.webhookForwarder = appState.webhookForwarder ?? WebhookForwarder(appState: appState)
     }
 
     /// Which machine this socket's requests come from.
@@ -351,6 +356,7 @@ class HookServer {
     private static let cursorSourceExactBytes = Data(#""_source":"cursor""#.utf8)
     private static let cursorCliSourceExactBytes = Data(#""_source":"cursor-cli""#.utf8)
     private static let ppidKeyBytes = Data(#""_ppid""#.utf8)
+    private static let ompSourceExactBytes = Data(#""_source":"pi""#.utf8)
     /// JSON `\uXXXX` escape — only then do we fall back to a full parse.
     private static let jsonUnicodeEscapeBytes = Data(#"\u"#.utf8)
     private static let cursorSourceFlexibleRegex: NSRegularExpression = {
@@ -415,6 +421,88 @@ class HookServer {
             && data.range(of: ppidKeyBytes) != nil
     }
 
+    // MARK: - Payload helpers
+
+    nonisolated private static func nonEmptyString(_ value: Any?) -> String? {
+        guard let string = value as? String else { return nil }
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func rawSessionId(from raw: [String: Any]) -> String? {
+        SubsessionRouter.sessionId(in: raw)
+    }
+
+    private static func pluginPpid(from raw: [String: Any]) -> Int? {
+        SubsessionRouter.positivePpid(in: raw)
+    }
+
+    nonisolated private static func codexSubagentMetadata(from raw: [String: Any]) -> CodexSubagentMetadata? {
+        guard let path = nonEmptyString(raw["transcript_path"]) else { return nil }
+        return CodexDiscovery.codexSubagentMetadata(inTranscriptPath: path)
+    }
+
+    /// OMP supervised processes inherit their launching session's process
+    /// ancestry but run a fresh OMP session. Treat a nested OMP process like a
+    /// child session so Agent Sub-Sessions settings still apply.
+    private func routeNestedOmpProcessIfNeeded(
+        data: Data,
+        raw: [String: Any],
+        mode: SubsessionMode
+    ) -> RoutedHook? {
+        guard case .local = origin,
+              SubsessionRouter.parentCardId(in: raw) == nil,
+              SessionSnapshot.normalizedSupportedSource(raw["_source"] as? String) == "pi",
+              let childSessionId = Self.rawSessionId(from: raw),
+              let rawProcessId = Self.pluginPpid(from: raw),
+              let processId = pid_t(exactly: rawProcessId) else {
+            return nil
+        }
+
+        guard let parentSessionId = appState.findAncestorSessionId(
+            forSource: "pi",
+            processId: processId,
+            excluding: childSessionId,
+            requireActive: true,
+            parentPidLookup: parentPidLookup
+        ) else {
+            return nil
+        }
+
+        if mode == .merge || mode == .hide {
+            appState.removeSession(childSessionId)
+        }
+
+        // Stamp the canonical subsession contract so SubsessionRouter routes
+        // this nested process exactly like any other declared child.
+        var child = raw
+        child[DeclaredSubsession.parentKey] = parentSessionId
+        child["agent_type"] = "omp"
+
+        let context = appState.subsessionContext
+        guard let link = SubsessionRouter.link(in: child, context: context) else {
+            return RoutedHook(data: data, json: child, rewritten: true)
+        }
+        let original = child
+        let outcome = SubsessionRouter.route(
+            &child,
+            link: link,
+            mode: mode,
+            cards: context.cards,
+            isBlockingRequest: {
+                HookEvent(json: original).map { Self.routeKind(for: $0) != .event } ?? false
+            }
+        )
+        switch outcome {
+        case .unchanged:
+            return RoutedHook(data: data, json: child, rewritten: true)
+        case .rewritten:
+            return RoutedHook(data: data, json: child, rewritten: true)
+        case .hidden:
+            return RoutedHook(data: data, json: child, response: Data("{}".utf8))
+        }
+    }
+
     /// A hook after Agent Sub-Sessions: `json` is its parsed payload when
     /// routing had to parse it (HookEvent is built from that, not reparsed).
     private struct RoutedHook {
@@ -424,7 +512,7 @@ class HookServer {
         var response: Data?
     }
 
-    /// Test seam for Agent Sub-Sessions pre-routing.
+    /// Test seam for Agent Sub-Sessions pre-routing (Cursor / Codex / plugin / OMP).
     internal func routeSubsessionPayloadIfNeededForTesting(
         data: Data
     ) -> (processedData: Data, responseData: Data?) {
@@ -440,13 +528,28 @@ class HookServer {
     /// Agent Sub-Sessions (#123, #151, #262, #378): find whose child the hook
     /// is (``SubsessionRouter/link(in:context:now:)``) and place it — on the
     /// child's own card, linked to its parent; folded into the parent's card;
-    /// or hidden.
+    /// or hidden. OMP children use canonical `_parent_session_id` and route
+    /// through ``SubsessionRouter`` alongside every other child kind.
     private func routeSubsessionPayloadIfNeeded(data: Data) -> RoutedHook {
         let mode = AppState.currentPluginSessionMode()
-        guard Self.mayNeedSubsessionRouting(data: data, mode: mode),
+        let mayBeNestedOmp = data.range(of: Self.ompSourceExactBytes) != nil
+            && data.range(of: Self.ppidKeyBytes) != nil
+        guard Self.mayNeedSubsessionRouting(data: data, mode: mode) || mayBeNestedOmp,
               var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return RoutedHook(data: data)
         }
+
+        // OMP nested-process routing: a fresh OMP session whose process ancestry
+        // includes an active parent OMP session is treated as a child.
+        if mayBeNestedOmp,
+           let routed = routeNestedOmpProcessIfNeeded(data: data, raw: raw, mode: mode) {
+            return routed
+        }
+
+        guard Self.mayNeedSubsessionRouting(data: data, mode: mode) else {
+            return RoutedHook(data: data, json: raw)
+        }
+
         let context = appState.subsessionContext
         guard let link = SubsessionRouter.link(in: raw, context: context) else {
             return RoutedHook(data: data, json: raw)
