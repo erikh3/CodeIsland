@@ -277,6 +277,32 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    nonisolated static func shouldCollapseOnGlobalClick(
+        surface: IslandSurface,
+        clickLocation: NSPoint,
+        panelFrame: NSRect?
+    ) -> Bool {
+        guard surface.isExpanded else { return false }
+        if case .approvalCard = surface { return false }
+        return panelFrame?.contains(clickLocation) != true
+    }
+
+    private func handleGlobalClick(at clickLocation: NSPoint) {
+        guard Self.shouldCollapseOnGlobalClick(
+            surface: appState.surface,
+            clickLocation: clickLocation,
+            panelFrame: panel?.frame
+        ) else { return }
+        if case .questionCard(let sessionId) = appState.surface {
+            appState.dismissQuestion(expectedSessionId: sessionId)
+            return
+        }
+        withAnimation(NotchAnimation.close) {
+            appState.surface = .collapsed
+            appState.cancelCompletionQueue()
+        }
+    }
+
     private func panelSize(for screen: NSScreen) -> NSSize {
         let desiredH = PanelHeightMetrics.desiredHeight(
             maxVisibleSessions: UserDefaults.standard.integer(forKey: SettingsKey.maxVisibleSessions)
@@ -471,25 +497,10 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         observeSettingsChanges()
         configureAutoScreenPolling()
 
-        // Global click monitor: close panel + repost click when clicking outside
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                guard let self = self, self.appState.surface.isExpanded else { return }
-                // Don't close during approval/question
-                switch self.appState.surface {
-                case .approvalCard, .questionCard: return
-                default: break
-                }
-                // Don't collapse if click is within the panel frame (event leaked on external display)
-                if let panelFrame = self.panel?.frame {
-                    let clickLocation = NSEvent.mouseLocation
-                    if panelFrame.contains(clickLocation) { return }
-                }
-                withAnimation(NotchAnimation.close) {
-                    self.appState.surface = .collapsed
-                    self.appState.cancelCompletionQueue()
-                }
-            }
+        // A dismissed question stays queued, so it can be answered later.
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            let clickLocation = NSEvent.mouseLocation
+            Task { @MainActor in self?.handleGlobalClick(at: clickLocation) }
         }
     }
 

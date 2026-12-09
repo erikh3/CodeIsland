@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import CodeIsland
+import CodeIslandCore
 
 final class PanelWindowControllerTests: XCTestCase {
     func testScreenHopMotionUsesMoreVisibleTiming() {
@@ -30,6 +31,27 @@ final class PanelWindowControllerTests: XCTestCase {
         XCTAssertEqual(frames.incoming.origin.x, newFrame.origin.x)
         XCTAssertEqual(frames.incoming.origin.y, newFrame.origin.y + 30)
         XCTAssertEqual(frames.incoming.size, newFrame.size)
+    }
+
+    func testOutsideClickCollapsesOnlyDismissibleSurfaces() {
+        let frame = NSRect(x: 600, y: 800, width: 420, height: 180)
+        let inside = NSPoint(x: 700, y: 850)
+        let outside = NSPoint(x: 100, y: 100)
+
+        let dismissible: [IslandSurface] = [.sessionList, .questionCard(sessionId: "s1"), .completionCard(sessionId: "s1")]
+        for surface in dismissible {
+            XCTAssertFalse(PanelWindowController.shouldCollapseOnGlobalClick(surface: surface, clickLocation: inside, panelFrame: frame))
+            XCTAssertTrue(PanelWindowController.shouldCollapseOnGlobalClick(surface: surface, clickLocation: outside, panelFrame: frame))
+        }
+        XCTAssertFalse(PanelWindowController.shouldCollapseOnGlobalClick(
+            surface: .approvalCard(sessionId: "s1"), clickLocation: outside, panelFrame: frame
+        ))
+        XCTAssertFalse(PanelWindowController.shouldCollapseOnGlobalClick(
+            surface: .collapsed, clickLocation: outside, panelFrame: frame
+        ))
+        XCTAssertTrue(PanelWindowController.shouldCollapseOnGlobalClick(
+            surface: .sessionList, clickLocation: inside, panelFrame: nil
+        ))
     }
 
     /// A click on a button, a row or the card's background must leave key
