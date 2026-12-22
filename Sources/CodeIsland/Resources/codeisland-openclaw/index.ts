@@ -103,6 +103,8 @@ const ENV_KEYS = [
   "ZELLIJ_PANE_ID",
   "ZELLIJ_SESSION_NAME",
   "WEZTERM_PANE",
+  "TERN_PANE",
+  "TERN_WINDOW_KEY",
   "__CFBundleIdentifier",
 ] as const;
 
